@@ -52,3 +52,37 @@ def test_resumed_saved_deal_can_be_shared_and_opened_by_someone_else(client, mon
     assert opened.status_code == 200, opened.text
     assert opened.json()["mapping"] == {"loan_id": "loan_id"}
     assert m.s3_store.load_share(token)["upload_bytes"] == CSV
+
+
+def test_sharing_a_resumed_deal_copies_its_bytes_without_parsing(client, monkeypatch):
+    """A deal saved with its ingest info resumes lazily; sharing it must hand
+    back the saved bytes, not parse the whole file first (that memory spike
+    killed the ECS task on large deals)."""
+    _use_fake_s3(monkeypatch)
+    m._PROFILES_CACHE.clear()
+    info = m._register_ingest(CSV, "tape.csv")
+    m.s3_store.save_profile(
+        "alice@lendable.io",
+        "new-deal",
+        upload_bytes=CSV,
+        upload_name="tape.csv",
+        mapping={"loan_id": "loan_id"},
+        currency=None,
+        gi_overrides=None,
+        label="New deal",
+        ingest_info=m.INGEST_INFO[info["ingestId"]],
+    )
+
+    assert client.post("/api/auth/dummy", json={"email": "alice@lendable.io"}).status_code == 200
+    ingest_id = client.get("/api/profiles/new-deal").json()["ingestId"]
+    assert ingest_id in m._PENDING_INGESTS
+
+    def no_parse(*a, **kw):
+        raise AssertionError("share parsed the file")
+
+    monkeypatch.setattr(m, "_parse_upload", no_parse)
+    shared = client.post("/api/share", json={"ingestId": ingest_id, "mapping": {}})
+    assert shared.status_code == 200, shared.text
+    share = m.s3_store.load_share(shared.json()["token"])
+    assert share["upload_bytes"] == CSV
+    assert share["upload_name"] == "tape.csv"
