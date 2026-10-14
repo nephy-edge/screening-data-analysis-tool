@@ -80,24 +80,21 @@ jobs:
       - image: cimg/python:3.11
     steps:
       - checkout
-      - setup_remote_docker:
-          docker_layer_caching: true
+      - setup_remote_docker
       - run:
           name: Compile-check the Python
           command: python -m compileall -q app.py theme.py scripts/ web_api/ && echo ok
       - build_and_healthcheck
 
   ############################################################################
-  # main only. Builds again (the layer cache makes this cheap), then rolls the
-  # Express service.
+  # main only. Builds again, then rolls the Express service.
   ############################################################################
   deploy:
     docker:
       - image: cimg/aws:2024.03
     steps:
       - checkout
-      - setup_remote_docker:
-          docker_layer_caching: true
+      - setup_remote_docker
       - build_and_healthcheck
 
       - run:
