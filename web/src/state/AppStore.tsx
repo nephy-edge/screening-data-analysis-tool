@@ -22,6 +22,7 @@ import {
   type RevolvingResponse,
   type RestorePayload,
   type UeModelAssumptions,
+  type WhatIf,
 } from '../api/engine';
 import { aggregateChartData } from '../lib/chartAggregate';
 import { friendlyError } from '../lib/friendlyError';
@@ -133,7 +134,7 @@ type Action =
   | { type: 'analysisFail'; error: string }
   | { type: 'toggleModel'; modelKey: ModelKey }
   | { type: 'chatStart'; question: string }
-  | { type: 'chatDone'; answer: string }
+  | { type: 'chatDone'; answer: string; whatif?: WhatIf | null }
   | { type: 'chatFail'; error: string }
   | { type: 'addChartCard'; card: ChartCardSpec }
   | { type: 'updateChartCard'; id: number; patch: Partial<ChartCardSpec> }
@@ -248,6 +249,7 @@ function reducer(state: AppState, action: Action): AppState {
       return { ...state, derivedColumns: action.columns };
     case 'restoreProfile': {
       const { payload } = action;
+      const view = payload.viewState ?? {};
       const mappings: ColumnMapping[] = Object.entries(payload.mapping).map(
         ([fieldKey, sourceColumn]) => ({ fieldKey, sourceColumn }),
       );
@@ -299,17 +301,17 @@ function reducer(state: AppState, action: Action): AppState {
               status: 'done',
             }
           : { rows: 0, cohorts: 0, lossRate: 0, ltv: 0, status: 'idle' },
-        customCharts: [],
+        customCharts: (view.customCharts as ChartCardSpec[] | undefined) ?? [],
         sessionId: action.sessionId,
         dealLabel: payload.label,
         savedAt: null,
         saveError: null,
         shareUrl: null,
         shareError: null,
-        dedupeActive: false,
-        selectedCohorts: null,
-        ltvInputs: initialState.ltvInputs,
-        ueModelInputs: null,
+        dedupeActive: (view.dedupeActive as boolean | undefined) ?? false,
+        selectedCohorts: (view.selectedCohorts as string[] | null | undefined) ?? null,
+        ltvInputs: { ...initialState.ltvInputs, ...(view.ltvInputs as Partial<LtvCalcInputs> | undefined) },
+        ueModelInputs: (view.ueModelInputs as UeModelAssumptions | null | undefined) ?? null,
       };
     }
     case 'saveStart':
@@ -426,7 +428,7 @@ function reducer(state: AppState, action: Action): AppState {
     case 'chatDone':
       return {
         ...state,
-        chatHistory: [...state.chatHistory, { role: 'assistant', content: action.answer }],
+        chatHistory: [...state.chatHistory, { role: 'assistant', content: action.answer, whatif: action.whatif ?? null }],
         chatRunning: false,
       };
     case 'chatFail':
@@ -479,12 +481,13 @@ export function getChartDataSources(state: AppState): Record<string, Array<Recor
 }
 
 /** A saved run's cached result, or null when it must be re-run: Revolving
- * runs saved before the Performance tab existed lack `performance`, which
- * the Performance / LTV / Unit Economics tabs need. */
+ * runs saved before the Performance tab (or its LTV loss basis) existed lack
+ * the `performance` figures the Performance / LTV / Unit Economics tabs need. */
 function usableCachedResult<T extends { modelKey: string; analysisResult?: unknown }>(payload: T) {
   const cached = payload.analysisResult as Record<string, unknown> | null | undefined;
   if (!cached) return null;
-  if (payload.modelKey === 'revolving' && !cached.performance) return null;
+  const perf = cached.performance as { lossRateBasis?: string } | undefined;
+  if (payload.modelKey === 'revolving' && !perf?.lossRateBasis) return null;
   return payload.analysisResult as T['analysisResult'];
 }
 
@@ -696,7 +699,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const history = state.chatHistory;
       dispatch({ type: 'chatStart', question });
       try {
-        const { answer } = state.modelKey === 'revolving'
+        const { answer, whatif } = state.modelKey === 'revolving'
           ? await askRevolvingAi({
               ingest,
               generalInputs: state.generalInputs.revolving ?? null,
@@ -731,7 +734,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
               }
             : {}),
         });
-        dispatch({ type: 'chatDone', answer });
+        dispatch({ type: 'chatDone', answer, whatif });
       } catch (err) {
         dispatch({
           type: 'chatFail',
@@ -801,6 +804,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
           chatHistory: state.chatHistory,
           analysisContext: state.analysisContext,
           analysisResult: activeResult(),
+          viewState: {
+            ltvInputs: state.ltvInputs,
+            ueModelInputs: state.ueModelInputs,
+            selectedCohorts: state.selectedCohorts,
+            customCharts: state.customCharts,
+            dedupeActive: state.dedupeActive,
+          },
         });
         const url = `${window.location.origin}${window.location.pathname}?share=${token}`;
         dispatch({ type: 'shareDone', url });

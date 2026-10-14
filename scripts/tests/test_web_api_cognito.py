@@ -154,6 +154,9 @@ def google(monkeypatch):
     )
     monkeypatch.setattr(m, "_fetch_google_userinfo", lambda at: {"email": state["email"]})
     monkeypatch.setattr(m, "_save_google_tokens", lambda: None)
+    # These tests cover the per-user OAuth Drive connection; a service-account
+    # key in the local .env would otherwise report Drive as connected.
+    monkeypatch.setattr(m, "_service_account_info", lambda: None)
     m._PENDING_GOOGLE_OAUTH_STATES.clear()
     return state
 
