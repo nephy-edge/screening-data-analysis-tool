@@ -781,6 +781,12 @@ def _build_lending_export_workbook(
                         None,
                     ),
                     (
+                        "Principal Outstanding",
+                        sm.get("principalOutstanding"),
+                        "ASSUMPTION: an estimate, not on the loan tape. Per loan where Reached T+3? is FALSE: Principal - Total Paid x Principal / (Principal + Expected Interest + Expected Fee), floored at 0. Assumes each payment is split pro rata between principal and interest/fees; other companies may allocate payments differently.",
+                        None,
+                    ),
+                    (
                         "Loss Rate",
                         sm.get("lossRate"),
                         "The average share of the money owed that was not repaid, across cohorts whose loans have reached the end of their term.",
