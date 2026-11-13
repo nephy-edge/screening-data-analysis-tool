@@ -10,12 +10,25 @@ against a client's original file."""
 
 import io
 import json
+import re
+from datetime import datetime
 
 import pandas as pd
 import streamlit as st
 from openpyxl import Workbook, load_workbook
 from openpyxl.chart import AreaChart, BarChart, LineChart, Reference, ScatterChart, Series
+from openpyxl.chart.shapes import GraphicalProperties
+from openpyxl.chart.text import RichText
+from openpyxl.drawing.line import LineProperties
+from openpyxl.drawing.text import (
+    CharacterProperties,
+    Paragraph,
+    ParagraphProperties,
+    RichTextProperties,
+)
+from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
+from openpyxl.worksheet.properties import PageSetupProperties
 from rental_analysis.data_input import OPTIONAL_COLUMNS, REQUIRED_COLUMNS
 from rental_analysis.data_questionnaire import QUESTIONS
 from rental_analysis.general_analysis import describe as general_analysis
@@ -81,6 +94,9 @@ def _write_custom_charts_sheet(writer, export_charts):
             c = chart_map[ec["kind"]]()
             c.title = ec["title"]
             c.height, c.width = 10, 20
+            c.x_axis.delete = False
+            c.y_axis.delete = False
+            c.legend.position = "b"
             data = Reference(
                 cc_ws, min_col=2, min_row=header_row, max_col=1 + n_series_cols, max_row=data_end
             )
@@ -92,6 +108,9 @@ def _write_custom_charts_sheet(writer, export_charts):
             sc = ScatterChart()
             sc.title = ec["title"]
             sc.height, sc.width = 10, 20
+            sc.x_axis.delete = False
+            sc.y_axis.delete = False
+            sc.legend.position = "b"
             sc.x_axis.title = ec["x_col"]
             sc.y_axis.title = ec["y_title"]
             xvalues = Reference(cc_ws, min_col=1, min_row=data_start, max_row=data_end)
@@ -156,21 +175,476 @@ def _write_checks_sheet(writer, checks, sheet_name="Data Checks"):
         ws.cell(row=r, column=3, value=chk.get("message", ""))
         r += 1
         detail = chk.get("detail")
-        if detail:
+        if detail is not None and len(detail):
             if chk.get("detail_expander"):
                 ws.cell(row=r, column=3, value=chk["detail_expander"])
                 r += 1
             # detail rows are all dicts with the same keys - write a header
             # from the first row's keys, then one row per record.
-            detail_df = pd.DataFrame(list(detail))
+            detail_df = detail if isinstance(detail, pd.DataFrame) else pd.DataFrame(list(detail))
             for c_idx, col in enumerate(detail_df.columns, 1):
-                ws.cell(row=r, column=c_idx, value=col)
+                ws.cell(row=r, column=c_idx, value=col).font = Font(bold=True)
             r += 1
             for _, row in detail_df.iterrows():
                 for c_idx, col in enumerate(detail_df.columns, 1):
                     ws.cell(row=r, column=c_idx, value=row[col])
                 r += 1
             r += 1
+
+
+_PCT_RE = re.compile(
+    r"%|rate|loss|margin|ltv|ltgbv|deval|slippage|haircut|ratio|pvd|irr|apr|advance|finance", re.I
+)
+_MONEY_RE = re.compile(r"principal|interest|fee|paid|due|gbv|amount|revenue|value|size", re.I)
+_TERM_RE = re.compile(r"term|days", re.I)
+_MAX_FORMAT_ROWS = 250_000  # beyond this only headers/widths are styled
+
+# Lendable style guide (template-guide skill): green header #155B54, dark-grey
+# accent #9E9E9E, Proxima Nova, 1dp numbers (interest rates 2dp), dd mon yy dates.
+_GREEN, _GREY, _DARK_GREY, _FONT = "155B54", "9E9E9E", "6B6B6B", "Proxima Nova"
+
+
+def _style_workbook(wb, skip=("_App Session", "Chart Data", "General Inputs")):
+    """Make every sheet readable and on-brand: green header rows, grey sub-headers,
+    tinted section bands, fitted widths, frozen header, consistent alignment,
+    number formats chosen from the row/column label, A4 print setup with
+    classification + date header and 'x / y' footer. Presentation only - no
+    value is changed (empty metric values read 'n.a.')."""
+    base = Font(name=_FONT, size=11)
+    head_font = Font(name=_FONT, size=11, bold=True, color="FFFFFF")
+    head_fill = PatternFill("solid", fgColor=_GREEN)
+    sub_fill = PatternFill("solid", fgColor=_GREY)
+    band_fill = PatternFill("solid", fgColor="E3EEEC")
+    band_font = Font(name=_FONT, size=11, bold=True, color=_GREEN)
+    note_font = Font(name=_FONT, size=10, italic=True, color="595959")
+    for ws in wb.worksheets:
+        if ws.title in skip or ws.max_row < 1:
+            continue
+        big = ws.max_row > _MAX_FORMAT_ROWS
+        headers: dict[int, str] = {}
+        widths: dict[int, int] = {}
+        checks_sheet = ws.title == "Data Checks"
+        for row in ws.iter_rows(min_row=1, max_row=ws.max_row):
+            r = row[0].row
+            filled = [c for c in row if c.value is not None]
+            if not filled:
+                continue
+            sub_head = (
+                r > 1
+                and len(filled) > 1
+                and all(isinstance(c.value, str) and c.font and c.font.b for c in filled)
+            )
+            is_head = (
+                sub_head
+                or r == 1
+                or (
+                    len(filled) > 1
+                    and all(isinstance(c.value, str) for c in filled)
+                    and r < ws.max_row
+                    and isinstance(
+                        ws.cell(row=r + 1, column=filled[0].column).value, (int, float, datetime)
+                    )
+                )
+            )
+            metric_row = (
+                not is_head
+                and ws.cell(row=r, column=1).value is not None
+                and ws.cell(row=r, column=2).value is None
+                and ws.cell(row=r, column=3).value is not None
+                and headers.get(2) == "Value"
+            )
+            if metric_row:  # a metric with no value (engine returned nothing)
+                ws.cell(row=r, column=2, value="n.a.")
+                filled = [c for c in row if c.value is not None]
+            if is_head:
+                headers = {c.column: str(c.value) for c in filled}
+                for c in filled:
+                    c.font = head_font
+                    c.fill = sub_fill if sub_head else head_fill
+                    c.alignment = Alignment(
+                        wrap_text=True,
+                        vertical="center",
+                        horizontal="right" if str(c.value) == "Value" else "left",
+                    )
+                ws.row_dimensions[r].height = 20
+            elif (
+                r > 1
+                and len(filled) == 1
+                and filled[0].column == 1
+                and isinstance(filled[0].value, str)
+                and not filled[0].value.startswith("=")
+            ):
+                for col in range(1, 4):
+                    ws.cell(row=r, column=col).fill = band_fill
+                filled[0].font = band_font
+                filled[0].alignment = Alignment(vertical="center")
+                ws.row_dimensions[r].height = 20
+            for c in filled:
+                v = c.value
+                if r <= 120:
+                    n = 12 if (isinstance(v, str) and v.startswith("=")) else len(str(v)) + 2
+                    widths[c.column] = max(widths.get(c.column, 8), min(n, 60))
+                if is_head or (big and r > 1) or (c.fill.fgColor.rgb or "").endswith("E3EEEC"):
+                    continue
+                label = headers.get(c.column, "")
+                if label == "Value" and isinstance(ws.cell(row=r, column=1).value, str):
+                    label = ws.cell(row=r, column=1).value
+                c.font = base
+                horiz = "right" if label == "Value" or headers.get(c.column) == "Value" else None
+                if checks_sheet and isinstance(v, (int, float)):
+                    horiz = "left"
+                c.alignment = Alignment(vertical="center", horizontal=horiz)
+                if isinstance(v, bool):
+                    continue
+                if isinstance(v, datetime):
+                    c.number_format = "mmm yy" if "cohort" in label.lower() else "dd mmm yy"
+                elif isinstance(v, (int, float)):
+                    if _PCT_RE.search(label) and abs(v) <= 10:
+                        c.number_format = "0.00%" if "interest" in label.lower() else "0.0%"
+                    elif _TERM_RE.search(label):
+                        c.number_format = "#,##0.0"
+                    elif isinstance(v, int) and not _MONEY_RE.search(label):
+                        c.number_format = "#,##0"
+                    else:
+                        c.number_format = "#,##0.0"
+                elif isinstance(v, str) and headers.get(c.column) == "How it is calculated":
+                    c.font = note_font
+                    c.alignment = Alignment(wrap_text=True, vertical="center")
+                elif isinstance(v, str) and len(v) > 60 and not v.startswith("="):
+                    c.alignment = Alignment(wrap_text=True, vertical="center")
+        for col, w in widths.items():
+            ws.column_dimensions[get_column_letter(col)].width = w
+        ws.freeze_panes = "A2"
+        ws.sheet_properties.tabColor = _GREEN
+        ws.page_setup.paperSize = 9  # A4
+        ws.page_setup.orientation = "landscape"
+        ws.page_setup.fitToWidth, ws.page_setup.fitToHeight = 1, 0
+        ws.sheet_properties.pageSetUpPr = PageSetupProperties(fitToPage=True)
+        ws.oddHeader.left.text = "Confidential"
+        ws.oddHeader.right.text = "&D"
+        ws.oddFooter.center.text = "&P / &N"
+
+
+_APP_ORDER = [
+    "Summary",
+    "Data Checks",
+    "Data Input",
+    "Cohorts",
+    "LTV Analysis",
+    "Unit Economics",
+    "UE Model",
+    "Custom Visualizations",
+    "AskAI Chat History",
+    "General Inputs",
+    "_App Session",
+]
+# The Unit Economics Overview cards: (app label, ue_data key, kind, hint)
+_UE_CARDS = [
+    (
+        "Average Expected Term (days)",
+        "Average Expected Term",
+        "term",
+        "Principal-weighted average loan term, in days.",
+    ),
+    (
+        "Average Loss",
+        "Average Loss",
+        "pct",
+        "The average share of the money owed that was not repaid, across cohorts whose loans have reached the end of their term.",
+    ),
+    (
+        "Loss Rate Proxy (1-PvD)",
+        "Loss Rate Proxy (1-PvD)",
+        "pct",
+        "The share of money owed that was not paid, taken from the paid-versus-due ratio.",
+    ),
+    (
+        "Average Principal Amount",
+        "Average Principal Amount",
+        "num",
+        "Average principal loaned per loan record.",
+    ),
+    ("Average Fee %", "Average Fee %", "pct", "Expected fees as a share of total principal."),
+    (
+        "Average Product Interest Rate",
+        "Average Interest %",
+        "pct",
+        "Expected interest as a share of total principal.",
+    ),
+    (
+        "Sense-check Margin",
+        "Sense-check Margin",
+        "pct",
+        "Fees and interest together, used as a sanity check on the product economics.",
+    ),
+]
+_CHART_GREY = "6B6B6B"
+_LEGEND = {
+    "Loss Rate": "Loss rate",
+    "Weighted Avg Term": "Average term (days)",
+    "Interest %": "Interest rate",
+    "Fee %": "Fee rate",
+}
+
+
+def _light_grid(axis):
+    axis.majorGridlines.spPr = GraphicalProperties(ln=LineProperties(solidFill="E3E6EA", w=6350))
+
+
+def _polish(chart, x_title, y_title, y_fmt, n_cats):
+    """openpyxl >= 3.1 writes axes hidden unless told otherwise (the reason
+    earlier exports showed bare lines). Show both axes, light grid, number
+    formats, rotated + thinned cohort labels, legend underneath. Axis titles
+    are left off on purpose - units live in the chart title / number format and
+    the titles collided with the tick labels."""
+    chart.x_axis.delete = False
+    chart.y_axis.delete = False
+    chart.y_axis.numFmt = y_fmt
+    chart.y_axis.number_format = y_fmt
+    _light_grid(chart.y_axis)
+    chart.x_axis.tickLblPos = "low"  # keep labels under the plot when values go negative
+    chart.x_axis.tickLblSkip = max(1, n_cats // 14)
+    chart.x_axis.txPr = RichText(
+        bodyPr=RichTextProperties(rot=-2700000, vert="horz"),
+        p=[
+            Paragraph(
+                pPr=ParagraphProperties(defRPr=CharacterProperties(sz=800)),
+                endParaRPr=CharacterProperties(),
+            )
+        ],
+    )
+    chart.title.overlay = False
+    chart.legend.position = "t"
+    chart.legend.overlay = False
+    chart.varyColors = False
+    chart.roundedCorners = False
+
+
+def _cohort_chart(
+    ws, title, cat_col, series, first, last, hdr, anchor, pct=True, data_ws=None, y_title=None
+):
+    """Native line chart over a cohort table (on `data_ws`, default `ws`),
+    placed on `ws`. `series` is [(column, hex colour, dashed)]; the dashed grey
+    ones are the app's flat Avg / 95th %ile reference lines."""
+    src = data_ws or ws
+    chart = LineChart()
+    chart.title = title
+    chart.height, chart.width = 9.5, 18
+    for col, colour, dashed in series:
+        chart.add_data(
+            Reference(src, min_col=col, min_row=hdr, max_row=last), titles_from_data=True
+        )
+        sr = chart.series[-1]
+        sr.graphicalProperties.line.solidFill = colour
+        sr.smooth = False
+        if dashed:
+            sr.marker.symbol = "none"
+            sr.graphicalProperties.line.dashStyle = "dash"
+            sr.graphicalProperties.line.width = 15000
+        else:
+            sr.marker.symbol = "circle"
+            sr.marker.size = 4
+            sr.marker.graphicalProperties.solidFill = colour
+            sr.marker.graphicalProperties.line.solidFill = colour
+            sr.graphicalProperties.line.width = 22000
+    chart.set_categories(Reference(src, min_col=cat_col, min_row=first, max_row=last))
+    _polish(chart, "Cohort", y_title or title, "0.0%" if pct else "#,##0", last - first + 1)
+    ws.add_chart(chart, anchor)
+
+
+def _chart_data_sheet(wb):
+    """Hidden sheet that holds the numbers behind the charts, so they don't
+    clutter the app-style tabs."""
+    return wb["Chart Data"] if "Chart Data" in wb.sheetnames else wb.create_sheet("Chart Data")
+
+
+def _label(cohort):
+    return cohort.strftime("%b %y") if hasattr(cohort, "strftime") else str(cohort)[:7]
+
+
+def _num_or_none(v):
+    return None if v is None or pd.isna(v) else float(v)
+
+
+def _write_app_ue_sheet(wb, ue_data, chart_df):
+    """'Unit Economics' sheet laid out like the app's Overview sub-tab: the
+    metric cards, then the four per-cohort charts (2x2) with their Avg lines.
+    The cohort numbers the charts plot live on the hidden 'Chart Data' sheet."""
+    ws = wb.create_sheet("Unit Economics")
+    for i, h in enumerate(["Metric", "Value", "How it is calculated"], 1):
+        ws.cell(row=1, column=i, value=h)
+    for r, (label, key, kind, hint) in enumerate(_UE_CARDS, start=2):
+        ws.cell(row=r, column=1, value=label)
+        c = ws.cell(row=r, column=2, value=_num_or_none(ue_data.get(key)))
+        c.number_format = {"pct": "0.0%", "term": "#,##0.0", "num": "#,##0"}[kind]
+        ws.cell(row=r, column=3, value=hint)
+    if chart_df is None or chart_df.empty:
+        return
+    cd = _chart_data_sheet(wb)
+    c0 = 8  # Summary's chart data takes columns A-E
+    cd.cell(row=1, column=c0, value="Cohort")
+    n = len(chart_df)
+    for i, cohort in enumerate(chart_df["Cohort"], start=1):
+        cd.cell(row=1 + i, column=c0, value=_label(cohort))
+    specs = [
+        ("Loss per Cohort", "Loss Rate", "Average Loss", "155B54", True, "Loss rate"),
+        (
+            "Average Term per Cohort (days)",
+            "Weighted Avg Term",
+            "Average Expected Term",
+            "3A9D8F",
+            False,
+            "Days",
+        ),
+        (
+            "Average Product Interest Rate per Cohort",
+            "Interest %",
+            "Average Interest %",
+            "E9A23B",
+            True,
+            "Interest % of principal",
+        ),
+        (
+            "Average Fee Percent per Cohort",
+            "Fee %",
+            "Average Fee %",
+            "4A6572",
+            True,
+            "Fee % of principal",
+        ),
+    ]
+    top = 2 + len(_UE_CARDS) + 1
+    for j, (title, col, avg_key, colour, pct, y_title) in enumerate(specs):
+        vc, ac = c0 + 1 + 2 * j, c0 + 2 + 2 * j
+        cd.cell(row=1, column=vc, value=_LEGEND.get(col, col))
+        cd.cell(
+            row=1, column=ac, value=f"Portfolio average: {_num_label(ue_data.get(avg_key), pct)}"
+        )
+        avg = _num_or_none(ue_data.get(avg_key))
+        for i, v in enumerate(chart_df[col], start=1):
+            cd.cell(row=1 + i, column=vc, value=_num_or_none(v))
+            cd.cell(row=1 + i, column=ac, value=avg)
+        anchor = f"{'A' if j % 2 == 0 else 'H'}{top + (j // 2) * 21}"
+        _cohort_chart(
+            ws,
+            title,
+            c0,
+            [(vc, colour, False), (ac, _CHART_GREY, True)],
+            2,
+            1 + n,
+            1,
+            anchor,
+            pct=pct,
+            data_ws=cd,
+            y_title=y_title,
+        )
+
+
+def _num_label(v, pct):
+    v = _num_or_none(v)
+    if v is None:
+        return ""
+    return f"{v * 100:.1f}%" if pct else f"{v:,.0f}"
+
+
+def _to_app_layout(wb, ue_data, chart_df, cohorts):
+    """Reshape the lending workbook to the app's tabs: one sheet per tab and
+    sub-tab (Summary, Data Checks, Data Input, Cohorts, LTV Analysis, Unit
+    Economics, UE Model, Custom Visualizations). Engine-only sheets are
+    dropped; 'General Inputs' stays but hidden because Data Input's formulas
+    read it."""
+    names = wb.sheetnames
+    for n in (
+        "Data Questionnaire",
+        "Cohorts for X or more loans",
+        "General Analysis",
+        "Unit Economics Analysis",
+    ):
+        if n in names:
+            del wb[n]
+    if "LTV Calculator" in names:  # the app's LTV Analysis tab IS the calculator
+        if "LTV Analysis" in names:
+            del wb["LTV Analysis"]
+        wb["LTV Calculator"].title = "LTV Analysis"
+    if "Custom Charts" in names:
+        wb["Custom Charts"].title = "Custom Visualizations"
+    _write_app_ue_sheet(wb, ue_data, chart_df)
+    if "Cohorts" in wb.sheetnames and "Loss Rate" in cohorts.columns and len(cohorts):
+        col = list(cohorts.columns).index("Loss Rate") + 1
+        _cohort_chart(
+            wb["Cohorts"],
+            "Loss Rate by Cohort",
+            1,
+            [(col, "155B54", False)],
+            2,
+            len(cohorts) + 1,
+            1,
+            f"{get_column_letter(len(cohorts.columns) + 2)}2",
+        )
+    for n in ("General Inputs", "Chart Data"):
+        if n in wb.sheetnames:
+            wb[n].sheet_state = "hidden"
+    for n in ("Summary", "LTV Analysis", "Unit Economics", "UE Model"):
+        if n in wb.sheetnames:
+            wb[n].sheet_view.showGridLines = False
+
+
+def _write_derived_data_input(dws, derived_data, n_rows):
+    """Put AI/user-derived columns on 'Data Input' as live Excel formulas.
+
+    ``derived_data`` = {"frame": source columns (computed values, one row per
+    Data Input row), "columns": [{"name", "formula", "fields"}], "field_of_src":
+    {source column: template field}}. A derived column mapped to a template
+    field overwrites that field's column; an unmapped one is appended. Source
+    columns the formula needs that aren't already on the sheet are appended as
+    values. A formula Excel can't mirror falls back to static computed values."""
+    from web_api.derive_columns import FormulaError, _collect_cols, _parse_formula, excel_formula
+
+    frame = derived_data["frame"]
+    cols = {dws.cell(row=1, column=c).value: c for c in range(1, dws.max_column + 1)}
+    letters = {}  # name a formula can use -> column letter
+
+    def add_column(header, values):
+        c = dws.max_column + 1
+        dws.cell(row=1, column=c, value=header)
+        for r, v in enumerate(values, start=2):
+            dws.cell(row=r, column=c, value=None if pd.isna(v) else v)
+        cols[header] = c
+        return c
+
+    for src, field in derived_data["field_of_src"].items():
+        if field in cols:
+            letters[src] = get_column_letter(cols[field])
+    for d in derived_data["columns"]:
+        name = d["name"]
+        try:
+            for ref in _collect_cols(_parse_formula(d["formula"])):
+                if ref not in letters and ref in frame.columns:
+                    header = f"{ref} (source)" if ref in cols else ref
+                    letters[ref] = get_column_letter(add_column(header, frame[ref].tolist()))
+            template, is_date = excel_formula(
+                d["formula"],
+                lambda n: f"{letters[n]}{{r}}",
+                lambda n: f"${letters[n]}:${letters[n]}",
+            )
+        except (FormulaError, KeyError):
+            template = None
+        targets = [cols[f] for f in d["fields"] if f in cols]
+        if not targets:
+            targets = [
+                add_column(name if name not in cols else f"{name} (derived)", [None] * n_rows)
+            ]
+        for c in targets:
+            for r in range(2, n_rows + 2):
+                cell = dws.cell(row=r, column=c)
+                if template is None:
+                    v = frame[name].iloc[r - 2]
+                    cell.value = None if pd.isna(v) else v
+                else:
+                    cell.value = template.replace("{r}", str(r))
+                    if is_date:
+                        cell.number_format = "yyyy-mm-dd"
+        letters[name] = get_column_letter(targets[0])
 
 
 @st.cache_data(
@@ -196,6 +670,9 @@ def _build_lending_export_workbook(
     ltv_calculator=None,
     ue_model=None,
     checks=None,
+    derived_data=None,
+    summary_cohorts=None,
+    app_layout=False,
 ):
     """Cached on its inputs so it's only rebuilt when the analysis or queued
     custom charts actually change, rather than on every Streamlit rerun (e.g.
@@ -277,44 +754,48 @@ def _build_lending_export_workbook(
                     dws.cell(
                         row=r, column=11
                     ).value = f'=IF(OR(ISBLANK(B{r}),ISBLANK(C{r})),"",C{r}-B{r})'
+            if derived_data:
+                _write_derived_data_input(dws, derived_data, written_rows)
 
         if summary_metrics:
             sm = summary_metrics
-            # "Reached T+3?" is column 9 (I) when Term was supplied, else 10 (J)
-            # - see the matured_col shift above. Used only in the how-calculated
-            # text so the note points at the real column.
-            matured_letter = "I" if term_supplied else "J"
             _write_summary_sheet(
                 writer,
                 [
                     (
                         "Data up to",
                         sm.get("dataUpTo"),
-                        "Most recent loan disbursement date in the tape (as-of point for the snapshot).",
+                        "The date of the most recent loan in the file. Everything is measured up to this date.",
                         None,
                     ),
                     (
                         "Outstanding GBV",
                         sm.get("outstandingGbv"),
-                        f"SUM of (Principal + Expected Interest + Expected Fee - Total Paid) over 'Data Input' rows where Reached T+3? ({matured_letter} column) is FALSE.",
+                        "What borrowers still owe on loans that have not yet reached the end of their term: principal, interest and fees, less what has already been paid.",
+                        None,
+                    ),
+                    (
+                        "Principal Outstanding",
+                        sm.get("principalOutstanding"),
+                        "ASSUMPTION: an estimate, not on the loan tape. The principal still owed on loans that have not yet reached the end of their term, assuming each payment is split pro rata between principal and interest/fees (other companies may allocate payments differently).",
                         None,
                     ),
                     (
                         "Loss Rate",
                         sm.get("lossRate"),
-                        "Engine 'Average Loss' = portfolio average loss rate across matured cohorts.",
+                        "The average share of the money owed that was not repaid, across cohorts whose loans have reached the end of their term.",
                         None,
                     ),
                     (
                         "95th %ile Loss Rate",
                         sm.get("pctile95LossRate"),
-                        "Engine '95th Percentile Losses' = the loss-rate level only 5% of matured cohorts exceed.",
+                        "A cautious loss level: only 1 in 20 cohorts lost more than this.",
                         None,
                     ),
                     (
                         "Product Interest Rate",
                         sm.get("productInterestRate"),
-                        "Engine 'Average Interest %' = Expected Interest as a share of Principal across all loans.",
+                        "Total interest the loans are expected to earn, as a share of the total amount lent. Not annualised.",
                         None,
                     ),
                     ("", None, "", None),
@@ -322,62 +803,62 @@ def _build_lending_export_workbook(
                     (
                         "Date Range",
                         f"{sm.get('dateRangeStart')} to {sm.get('dateRangeEnd')}",
-                        "Earliest disbursement date to the tape as-of (extraction) date.",
+                        "From the first loan in the file to the date the data runs up to.",
                         None,
                     ),
-                    ("Loans", sm.get("loans"), "Total loan records in the tape.", None),
+                    ("Loans", sm.get("loans"), "Number of loans in the file.", None),
                     (
                         "Value of Principal Disbursed",
                         None,
-                        "SUM('Data Input'!D:D) - total principal lent.",
+                        "Total amount lent across all loans.",
                         "=SUM('Data Input'!D:D)",
                     ),
                     (
                         "Total Collected",
                         sm.get("totalCollected"),
-                        "SUM('Data Input'!H:H) - total cash collected to date.",
+                        "Total cash received from borrowers so far.",
                         "=SUM('Data Input'!H:H)",
                     ),
                     (
                         "Expected Interest %",
                         sm.get("expectedInterestPct"),
-                        "Expected Interest as a share of total principal: SUM(Expected Interest)/SUM(Principal).",
+                        "Total expected interest as a share of the total amount lent.",
                         None,
                     ),
                     (
                         "Expected Fee %",
                         sm.get("expectedFeePct"),
-                        "Expected Fee as a share of total principal: SUM(Expected Fee)/SUM(Principal).",
+                        "Total expected fees as a share of the total amount lent.",
                         None,
                     ),
                     (
                         "Avg Loan Value",
                         sm.get("avgLoanValue"),
-                        "Average principal per loan: SUM(Principal)/COUNT(loans).",
+                        "Average amount lent per loan.",
                         None,
                     ),
                     (
                         "Avg Total Revenue",
                         sm.get("avgTotalRevenuePct"),
-                        "Expected interest + fees as a share of total principal.",
+                        "Expected interest and fees together, as a share of the total amount lent.",
                         None,
                     ),
                     (
                         "PvD",
                         sm.get("pvd"),
-                        "Paid-vs-Due = SUM(Total Paid)/SUM(Total Due) over matured loans (Reached T+3? = TRUE).",
+                        "Paid versus due: how much of what was owed has been paid, for loans that have reached the end of their term.",
                         None,
                     ),
                     (
                         "Weighted Avg Term (matured)",
                         sm.get("weightedAvgTermMatured"),
-                        "Principal-weighted average term (days) over matured loans only.",
+                        "Average loan length in days, giving larger loans more weight. Loans that have reached the end of their term only.",
                         None,
                     ),
                     (
                         "APR Proxy",
                         sm.get("aprProxy"),
-                        "Product Interest Rate / (Weighted Avg Term in months) x 12, where months = days / 30.4375 - a simple flat-rate annualization (no compounding, no amortization solve).",
+                        "A simple yearly rate: the product interest rate scaled up to a full year using the average loan length. No compounding.",
                         None,
                     ),
                 ],
@@ -400,7 +881,7 @@ def _build_lending_export_workbook(
             cats = Reference(ltv_ws, min_col=1, min_row=8, max_row=7 + len(lending_chart_data))
             c.add_data(data, titles_from_data=True)
             c.set_categories(cats)
-            ltv_ws.add_chart(c, "B8")
+            ltv_ws.add_chart(c, "D2")
 
         ue_df = pd.DataFrame(list(ue_data.items()), columns=["Metric", "Value"])
         ue_df.to_excel(writer, sheet_name="Unit Economics Analysis", index=False)
@@ -421,10 +902,10 @@ def _build_lending_export_workbook(
             sr = 11
             lr = sr + len(lending_chart_data) - 1
             for title, col, anchor in [
-                ("Loss per Cohort", (1, 2), "B29"),
-                ("Average Term per Cohort (days)", (5, 6), "B48"),
-                ("Average Fee Percent per Cohort", (9, 10), "B67"),
-                ("Average Product Interest Percent per Cohort", (12, 13), "B86"),
+                ("Loss per Cohort", (1, 2), "O2"),
+                ("Average Term per Cohort (days)", (5, 6), "O32"),
+                ("Average Fee Percent per Cohort", (9, 10), "O62"),
+                ("Average Product Interest Percent per Cohort", (12, 13), "O92"),
             ]:
                 c = LineChart()
                 c.title = title
@@ -452,71 +933,103 @@ def _build_lending_export_workbook(
                 (
                     "Term bucket (months)",
                     ltv_calculator.get("greenTermBucket"),
-                    "Weighted average receivable term, snapped to the nearest tenor bucket.",
+                    "Average loan length in months, rounded to the nearest standard tenor.",
                 ),
                 (
                     "Product Interest Rate",
                     ltv_calculator.get("greenInterest"),
-                    "Weighted average gross interest rate, pulled from this analysis.",
+                    "Average interest rate on the loans in this analysis.",
                 ),
                 (
                     "95th %ile Loss",
                     ltv_calculator.get("greenLoss"),
-                    "95th percentile loss rate at T+3, or the Min Sector Loss Rate fallback.",
+                    "A cautious loss level at the end of term. The sector minimum is used if there is too little history.",
                 ),
                 ("", None, None),
                 ("Suggested LTV", None, None),
                 (
                     "FX High - Advance on Principal",
                     calc.get("ltv_high"),
-                    "FX High is the stressed, headline scenario.",
+                    "Headline case, assuming a large currency fall. Share of principal that can be advanced.",
                 ),
-                ("FX High - Advance on GBV", calc.get("ltgbv_high"), None),
-                ("No FX - Advance on Principal", calc.get("ltv_no_fx"), None),
-                ("No FX - Advance on GBV", calc.get("ltgbv_no_fx"), None),
-                ("FX Low - Advance on Principal", calc.get("ltv_low"), None),
-                ("FX Low - Advance on GBV", calc.get("ltgbv_low"), None),
+                (
+                    "FX High - Advance on GBV",
+                    calc.get("ltgbv_high"),
+                    "Same case, as a share of gross loan value (principal plus interest and fees).",
+                ),
+                (
+                    "No FX - Advance on Principal",
+                    calc.get("ltv_no_fx"),
+                    "Case with no currency fall. Share of principal that can be advanced.",
+                ),
+                (
+                    "No FX - Advance on GBV",
+                    calc.get("ltgbv_no_fx"),
+                    "Same case, as a share of gross loan value.",
+                ),
+                (
+                    "FX Low - Advance on Principal",
+                    calc.get("ltv_low"),
+                    "Case with a smaller currency fall. Share of principal that can be advanced.",
+                ),
+                (
+                    "FX Low - Advance on GBV",
+                    calc.get("ltgbv_low"),
+                    "Same case, as a share of gross loan value.",
+                ),
                 ("", None, None),
                 ("FX Backup", None, None),
                 (
                     "Historical Devaluation",
                     calc.get("historical_fx_deval"),
-                    "99th-percentile historical FX devaluation for the country and tenor.",
+                    "How far the local currency fell against the dollar in the worst 1% of past periods, for this country and loan length.",
                 ),
                 (
                     "Utilized Historical FX Deval",
                     calc.get("utilized_fx_deval"),
-                    "The 6-month figure when the tenor is 6 months or less.",
+                    "Uses the 6-month figure when the loan is 6 months or shorter.",
                 ),
-                ("Stress FX Devaluation", calc.get("stress_fx_deval"), None),
+                (
+                    "Stress FX Devaluation",
+                    calc.get("stress_fx_deval"),
+                    "The historical fall, made more severe by the FX stress factor.",
+                ),
                 (
                     "Base FX Deval",
                     calc.get("base_fx_deval"),
-                    "Stress FX devaluation, capped at the hedge rate when hedged.",
+                    "The stressed fall, capped at the hedge level when the deal is hedged.",
                 ),
                 (
                     "FX Slippage Stress",
                     calc.get("fx_slippage"),
-                    "FX basis-risk slippage for the selected country.",
+                    "An extra allowance for the gap between the quoted currency rate and what can actually be achieved in this country.",
                 ),
-                ("Selected FX Deval (High)", calc.get("selected_fx_deval_high"), None),
-                ("Selected FX Deval (Low)", calc.get("selected_fx_deval_low"), None),
+                (
+                    "Selected FX Deval (High)",
+                    calc.get("selected_fx_deval_high"),
+                    "Base fall plus slippage plus the upper allowance for roll risk.",
+                ),
+                (
+                    "Selected FX Deval (Low)",
+                    calc.get("selected_fx_deval_low"),
+                    "Base fall plus slippage plus the lower allowance for roll risk.",
+                ),
                 ("", None, None),
                 ("Credit Stress Backup", None, None),
                 (
                     "Stress Loss",
                     calc.get("stress_loss_rate"),
-                    "Loss rate multiplied by the credit stress factor.",
+                    "The loss rate, made more severe by the credit stress factor.",
                 ),
                 (
                     "Min Sector Loss Rate",
                     calc.get("minimum_stress_loss"),
-                    "Sector-minimum stress loss floor.",
+                    "The lowest loss rate allowed for this sector.",
                 ),
                 (
                     "Selected Stress Loss",
                     calc.get("selected_stress_loss"),
-                    "Max(stress loss rate, minimum stress loss floor).",
+                    "The higher of the stressed loss rate and the sector minimum.",
                 ),
             ]
             _write_summary_sheet(
@@ -534,112 +1047,112 @@ def _build_lending_export_workbook(
                     (
                         "Gross IRR",
                         ue_model.get("Gross IRR"),
-                        "IRR of the matured-loan cash-flow profile at the default cost assumptions (no cost of finance).",
+                        "Yearly return on an average matured loan before funding costs, using the default cost assumptions.",
                         None,
                     ),
                     (
                         "Cost of Finance (% p.a.)",
                         ue_model.get("Cost of Finance (% p.a.)"),
-                        "Financing cost + facility fee + hedge cost, as decimals per annum.",
+                        "Funding cost, facility fee and hedging cost added together, per year.",
                         None,
                     ),
                     (
                         "Net IRR",
                         ue_model.get("Net IRR"),
-                        "Gross IRR minus Cost of Finance (% p.a.).",
+                        "Gross return after taking off the cost of finance.",
                         None,
                     ),
                     ("", None, "", None),
                     (
                         "Loss Rate used (Actual)",
                         ue_model.get("Loss Rate used (Actual)"),
-                        "Actual loss rate = (matured owed - matured paid) / matured owed.",
+                        "The share of the money owed on matured loans that was not paid.",
                         None,
                     ),
                     (
                         "Loss % of GBV",
                         ue_model.get("Loss % of GBV"),
-                        "Losses in dollars as a share of total principal.",
+                        "Losses in money terms, as a share of the total amount lent.",
                         None,
                     ),
                     (
                         "Estimated APR",
                         ue_model.get("Estimated APR"),
-                        "(Average Interest % / term in months) x 12 x 2 - a flat-rate annualization.",
+                        "A simple yearly interest rate worked out from the average interest and loan length. No compounding.",
                         None,
                     ),
                     (
                         "Implied Monthly Interest %",
                         ue_model.get("Implied Monthly Interest %"),
-                        "Estimated APR / 12.",
+                        "The estimated yearly rate spread over 12 months.",
                         None,
                     ),
                     (
                         "Cost of Finance (over loan life)",
                         ue_model.get("Cost of Finance (over loan life)"),
-                        "Cost of Finance (% p.a.) x (matured term in months / 12).",
+                        "The yearly cost of finance, scaled to the average length of a matured loan.",
                         None,
                     ),
                     ("", None, "", None),
                     (
                         "Income (net of losses)",
                         ue_model.get("Income (net of losses)"),
-                        "Matured revenue + matured origination income - losses in dollars.",
+                        "Interest and fees earned on matured loans, less losses.",
                         None,
                     ),
                     (
                         "Income (net of losses) margin",
                         ue_model.get("Income (net of losses) margin"),
-                        "Income (net of losses) / matured principal.",
+                        "Income net of losses, as a share of the amount lent on matured loans.",
                         None,
                     ),
                     (
                         "Variable costs",
                         ue_model.get("Variable costs"),
-                        "(Upfront + ongoing cost %) x matured principal.",
+                        "Upfront and ongoing costs on matured loans, based on the amount lent.",
                         None,
                     ),
                     (
                         "Product contribution",
                         ue_model.get("Product contribution"),
-                        "Income (net of losses) - variable costs.",
+                        "Income net of losses, after variable costs.",
                         None,
                     ),
                     (
                         "Product contribution margin",
                         ue_model.get("Product contribution margin"),
-                        "Product contribution / matured principal.",
+                        "Product contribution as a share of the amount lent on matured loans.",
                         None,
                     ),
                     ("", None, "", None),
                     (
                         "Upfront cost (% of principal)",
                         ue_model.get("Upfront cost (% of principal)"),
-                        "Default upfront cost assumption the analysis ran with.",
+                        "Upfront cost assumed in this analysis (the default).",
                         None,
                     ),
                     (
                         "Ongoing cost (% of principal)",
                         ue_model.get("Ongoing cost (% of principal)"),
-                        "Default ongoing cost assumption.",
+                        "Ongoing cost assumed in this analysis (the default).",
                         None,
                     ),
                     (
                         "Financing cost (% p.a.)",
                         ue_model.get("Financing cost (% p.a.)"),
-                        "Default financing cost assumption.",
+                        "Financing cost assumed in this analysis (the default).",
                         None,
                     ),
                     (
                         "Facility fee (% p.a.)",
                         ue_model.get("Facility fee (% p.a.)"),
-                        "Default facility fee assumption.",
+                        "Facility fee assumed in this analysis (the default).",
                         None,
                     ),
                     (
                         "Hedge cost (% p.a.)",
                         ue_model.get("Hedge cost (% p.a.)"),
-                        "Default hedge cost assumption.",
+                        "Hedging cost assumed in this analysis (the default).",
                         None,
                     ),
                 ],
@@ -648,6 +1161,83 @@ def _build_lending_export_workbook(
 
         # ---- Data Checks (app's Data Checks tab) ----
         _write_checks_sheet(writer, checks)
+
+        # Summary tab's chart: principal disbursed per cohort (all loans) as
+        # bars, the matured-only loss rate as a line on a second axis, plus
+        # the portfolio average and 95th %ile as flat reference lines.
+        if (
+            summary_cohorts is not None
+            and not summary_cohorts.empty
+            and "Summary" in writer.book.sheetnames
+        ):
+            sum_ws = writer.book["Summary"]
+            cd = _chart_data_sheet(writer.book)
+            sm_ = summary_metrics or {}
+            avg_loss, p95 = (
+                _num_or_none(sm_.get("lossRate")),
+                _num_or_none(sm_.get("pctile95LossRate")),
+            )
+            heads = [
+                "Cohort",
+                "Principal disbursed",
+                "Loss rate (matured loans)",
+                f"Portfolio average: {_num_label(avg_loss, True)}",
+                f"95th percentile: {_num_label(p95, True)}",
+            ]
+            for k, h in enumerate(heads, start=1):
+                cd.cell(row=1, column=k, value=h)
+            for i, (cohort, principal, loss) in enumerate(
+                zip(
+                    summary_cohorts["Cohort"],
+                    summary_cohorts["Total Principal"],
+                    summary_cohorts["Loss Rate"],
+                ),
+                start=2,
+            ):
+                cd.cell(row=i, column=1, value=_label(cohort))
+                cd.cell(row=i, column=2, value=_num_or_none(principal))
+                cd.cell(row=i, column=3, value=_num_or_none(loss))
+                cd.cell(row=i, column=4, value=avg_loss)
+                cd.cell(row=i, column=5, value=p95)
+            last = 1 + len(summary_cohorts)
+            bars = BarChart()
+            bars.title = "Principal disbursed (bars, $M) and loss rate (line, %) per cohort"
+            bars.height, bars.width = 11, 24
+            bars.add_data(Reference(cd, min_col=2, min_row=1, max_row=last), titles_from_data=True)
+            bars.set_categories(Reference(cd, min_col=1, min_row=2, max_row=last))
+            bars.series[0].graphicalProperties.solidFill = _GREY
+            bars.gapWidth = 40
+            _polish(bars, "Cohort", "Principal disbursed", '#,##0.0,,"M"', len(summary_cohorts))
+            line = LineChart()
+            for col_, colour_, dashed_ in [
+                (3, _GREEN, False),
+                (4, _CHART_GREY, True),
+                (5, "B23B3B", True),
+            ]:
+                line.add_data(
+                    Reference(cd, min_col=col_, min_row=1, max_row=last), titles_from_data=True
+                )
+                sr_ = line.series[-1]
+                sr_.graphicalProperties.line.solidFill = colour_
+                sr_.smooth = False
+                if dashed_:
+                    sr_.marker.symbol = "none"
+                    sr_.graphicalProperties.line.dashStyle = "dash"
+                    sr_.graphicalProperties.line.width = 15000
+                else:
+                    sr_.marker.symbol = "circle"
+                    sr_.marker.size = 5
+                    sr_.marker.graphicalProperties.solidFill = colour_
+                    sr_.graphicalProperties.line.width = 28000
+            line.set_categories(Reference(cd, min_col=1, min_row=2, max_row=last))
+            line.y_axis.axId = 200
+            line.y_axis.delete = False
+            line.y_axis.majorGridlines = None
+            line.y_axis.numFmt = "0%"
+            line.y_axis.number_format = "0%"
+            line.y_axis.crosses = "max"
+            bars += line
+            sum_ws.add_chart(bars, "E2")
 
         ga_summary = lending_general_analysis(df)
         ga_df = pd.DataFrame(
@@ -668,7 +1258,7 @@ def _build_lending_export_workbook(
             cats = Reference(ga_ws, min_col=1, min_row=6, max_row=4 + len(orig_source))
             c.add_data(data, titles_from_data=True)
             c.set_categories(cats)
-            ga_ws.add_chart(c, "A6")
+            ga_ws.add_chart(c, "D5")
 
         _write_custom_charts_sheet(writer, export_charts)
 
@@ -697,6 +1287,31 @@ def _build_lending_export_workbook(
             cfg_ws = writer.book.create_sheet("_App Session")
             cfg_ws["A1"] = json.dumps(session_cfg)
             cfg_ws.sheet_state = "hidden"
+
+        # Same order as the app's tabs / the agreed sheet list; anything else
+        # (LTV Calculator, UE Model, hidden session config) follows.
+        order = [
+            "General Inputs",
+            "Summary",
+            "Data Checks",
+            "Data Input",
+            "Data Questionnaire",
+            "Cohorts",
+            "Cohorts for X or more loans",
+            "General Analysis",
+            "LTV Analysis",
+            "LTV Calculator",
+            "Unit Economics Analysis",
+            "UE Model",
+            "Custom Charts",
+        ]
+        if app_layout:
+            _to_app_layout(writer.book, ue_data, lending_chart_data, cohorts)
+            order = _APP_ORDER
+        _style_workbook(writer.book)
+        writer.book._sheets.sort(
+            key=lambda ws: order.index(ws.title) if ws.title in order else len(order)
+        )
 
     buf.seek(0)
     return buf.getvalue()

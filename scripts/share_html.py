@@ -44,13 +44,73 @@ def _fmt(value: Any) -> str:
     return f"{n:,.2f}" if abs(n) >= 100 else f"{n:,.4f}"
 
 
+_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+_PCT_KEY = re.compile(
+    r"rate|pct|percent|margin|ltv|ltgbv|deval|slippage|haircut|ratio|pvd|apr|churn|irr|loss|%", re.I
+)
+_NOT_PCT = re.compile(r"term|count|loans|days|months|amount|value|size|number|principal", re.I)
+_WORDS = {
+    "Gbv": "GBV",
+    "Pvd": "PvD",
+    "Apr": "APR",
+    "Ltv": "LTV",
+    "Ltgbv": "LTGBV",
+    "Ue": "UE",
+    "Irr": "IRR",
+    "Fx": "FX",
+    "Mrr": "MRR",
+    "Pct": "%",
+    "Pctile95": "95th percentile",
+    "Pctile": "percentile",
+}
+
+
+def _fmt_key(key: Any, value: Any, unit: bool = False) -> str:
+    """Format ``value`` for the column / row called ``key``: fractions that are
+    rates as percentages (interest rates to 2dp, others 1dp), counts with
+    thousands separators, other numbers to 1dp."""
+    n = _num(value)
+    if n is None:
+        iso = re.fullmatch(r"(\d{4}-\d{2}-\d{2})(?:[T ]00:00:00)?", str(value))
+        if iso:  # "Jun 20" for cohorts, "01 Jun 20" otherwise (Lendable style)
+            y, mo, d = (int(x) for x in iso.group(1).split("-"))
+            mon = _MONTHS[mo - 1] if 1 <= mo <= 12 else str(mo)
+            # No strftime: it rejects years before 1900 on Windows, and bad tape dates exist.
+            return (
+                f"{mon} {y % 100:02d}"
+                if re.search("cohort", str(key), re.I)
+                else f"{d:02d} {mon} {y % 100:02d}"
+            )
+        return _fmt(value)
+    k = str(key)
+    if re.search(r"(cost|fee)_pct$", k):  # the UE model's cost inputs are already whole percents
+        return f"{n:,.1f}%"
+    if _PCT_KEY.search(k) and not _NOT_PCT.search(k) and abs(n) <= 10:
+        return f"{n * 100:.2f}%" if re.search("interest", k, re.I) else f"{n * 100:.1f}%"
+    if unit and re.search(r"term_?m$", k, re.I):  # e.g. maturedTermM
+        return f"{n:,.1f} months"
+    if unit and re.search("term", k, re.I) and not re.search("bucket|month|tenor", k, re.I):
+        return f"{n:,.1f} days"  # lending terms are in days
+    if n == int(n) and abs(n) < 1e15:
+        return f"{int(n):,}"
+    return f"{n:,.0f}" if abs(n) >= 1000 else f"{n:,.1f}"
+
+
 def _label(key: str) -> str:
-    """camelCase / snake_case keys -> "Title case" headings."""
+    """camelCase / snake_case keys -> readable headings (GBV, PvD, APR...)."""
     spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", str(key)).replace("_", " ")
-    return spaced[:1].upper() + spaced[1:]
+    words = [_WORDS.get(w[:1].upper() + w[1:], w) for w in spaced.split()]
+    text = " ".join(words)
+    return text[:1].upper() + text[1:]
 
 
 # --- blocks ------------------------------------------------------------------
+
+
+def _numlike(v: Any) -> bool:
+    return _num(v) is not None or (
+        isinstance(v, str) and re.fullmatch(r"-?[\d,.]+%?( days| months)?|n\.a\.", v) is not None
+    )
 
 
 def table(rows: list[Row] | None, title: str | None = None) -> str:
@@ -59,18 +119,26 @@ def table(rows: list[Row] | None, title: str | None = None) -> str:
     cols: list[str] = []
     for row in rows:
         cols += [k for k, v in row.items() if k not in cols and not isinstance(v, (list, dict))]
-    head = "".join(f"<th>{_esc(c)}</th>" for c in cols)
+    shown = {c: [_fmt_key(c, r.get(c)) for r in rows] for c in cols}
+    numeric = {c for c in cols if any(shown[c]) and all(_numlike(x) or not x for x in shown[c])}
+    numeric |= {"Value"} & set(
+        cols
+    )  # a Metric / Value table keeps its values in one right-hand column
+    head = "".join(f'<th class="{"n" if c in numeric else ""}">{_esc(c)}</th>' for c in cols)
     body = "".join(
         "<tr>"
         + "".join(
-            f'<td class="{"n" if _num(r.get(c)) is not None else ""}">{_esc(_fmt(r.get(c)))}</td>'
-            for c in cols
+            f'<td class="{"n" if c in numeric else ""}">{_esc(shown[c][i])}</td>' for c in cols
         )
         + "</tr>"
-        for r in rows
+        for i in range(len(rows))
     )
     cap = f"<h3>{_esc(title)}</h3>" if title else ""
-    return f'{cap}<div class="tw"><table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>'
+    kv_cls = " kv" if cols == ["Metric", "Value"] else ""
+    # A table with only a few columns (e.g. Reference lines) is kept to a width that
+    # suits them, so its numbers sit under their headings instead of across the page.
+    narrow = f' style="max-width:{260 * len(cols)}px"' if not kv_cls and len(cols) <= 4 else ""
+    return f'{cap}<div class="tw{kv_cls}"{narrow}><table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>'
 
 
 def kv(data: dict | None, title: str | None = None) -> str:
@@ -79,7 +147,17 @@ def kv(data: dict | None, title: str | None = None) -> str:
         return ""
     flat = [(k, v) for k, v in data.items() if not isinstance(v, (list, dict))]
     nested = [(k, v) for k, v in data.items() if isinstance(v, (list, dict)) and v]
-    out = table([{"Metric": _label(k), "Value": v} for k, v in flat], title) if flat else ""
+    out = (
+        table(
+            [
+                {"Metric": _label(k), "Value": "n.a." if v is None else _fmt_key(k, v, unit=True)}
+                for k, v in flat
+            ],
+            title,
+        )
+        if flat
+        else ""
+    )
     for k, v in nested:
         if isinstance(v, dict):
             out += kv(v, _label(k))
@@ -96,7 +174,7 @@ def checks(items: list[Row] | None) -> str:
     out = ""
     for c in items:
         level = c.get("level", "info")
-        out += f'<div class="chk {_esc(level)}"><b>{_esc(level.upper())}</b> {_esc(c.get("message", ""))}</div>'
+        out += f'<div class="chk {_esc(level)}"><b>{_esc(level.upper())}</b> {_esc(str(c.get("message", "")).replace("**", ""))}</div>'
         out += table(c.get("detail"))
     return out
 
@@ -142,6 +220,8 @@ def chart(
 
     lo, hi, yl = scale(left_vals)
     rlo, rhi, yr = scale(right_vals) if right else (0, 1, yl)
+    ltick = _tick_fmt([s for s in series if s not in right], left_vals)
+    rtick = _tick_fmt(list(right), right_vals)
     color = {s: PALETTE[i % len(PALETTE)] for i, s in enumerate(series)}
     parts = [f'<rect x="{ml}" y="{mt}" width="{pw}" height="{ph}" class="plot"/>']
     for i in range(5):
@@ -149,19 +229,19 @@ def chart(
         y = yl(v)
         parts.append(f'<line x1="{ml}" x2="{ml + pw}" y1="{y:.1f}" y2="{y:.1f}" class="grid"/>')
         parts.append(
-            f'<text x="{ml - 6}" y="{y + 4:.1f}" class="ax" text-anchor="end">{_esc(_fmt_tick(v))}</text>'
+            f'<text x="{ml - 6}" y="{y + 4:.1f}" class="ax" text-anchor="end">{_esc(ltick(v))}</text>'
         )
         if right:
             rv = rlo + (rhi - rlo) * i / 4
             parts.append(
-                f'<text x="{ml + pw + 6}" y="{y + 4:.1f}" class="ax">{_esc(_fmt_tick(rv))}</text>'
+                f'<text x="{ml + pw + 6}" y="{y + 4:.1f}" class="ax">{_esc(rtick(rv))}</text>'
             )
     every = max(1, math.ceil(n / MAX_CATEGORY_TICKS))
     for i, d in enumerate(data):
         if i % every == 0:
             parts.append(
                 f'<text x="{xs[i]:.1f}" y="{mt + ph + 14}" class="ax" text-anchor="end" '
-                f'transform="rotate(-35 {xs[i]:.1f} {mt + ph + 14})">{_esc(str(d[x])[:10])}</text>'
+                f'transform="rotate(-35 {xs[i]:.1f} {mt + ph + 14})">{_esc(_xlabel(d[x]))}</text>'
             )
     base = [0.0] * n
     for s in areas:
@@ -210,7 +290,7 @@ def chart(
                 f'<line x1="{ml}" x2="{ml + pw}" y1="{yl(r):.1f}" y2="{yl(r):.1f}" class="ref"/>'
             )
             parts.append(
-                f'<text x="{ml + pw - 4}" y="{yl(r) - 4:.1f}" class="ax" text-anchor="end">{_esc(name)} {_esc(_fmt_tick(r))}</text>'
+                f'<text x="{ml + pw - 4}" y="{yl(r) - 4:.1f}" class="ax" text-anchor="end">{_esc(name)} {_esc(ltick(r))}</text>'
             )
     legend = "".join(
         f'<span><i style="background:{color[s]}"></i>{_esc(s)}{" (right axis)" if s in right else ""}</span>'
@@ -218,6 +298,28 @@ def chart(
     )
     svg = f'<svg viewBox="0 0 {w} {h}" role="img" aria-label="{_esc(title)}">{"".join(parts)}</svg>'
     return f'<figure class="card"><figcaption>{_esc(title)}</figcaption>{svg}<div class="lg">{legend}</div></figure>'
+
+
+def _tick_fmt(names: list[str], vals: list[float]):
+    """Axis tick formatter: percentages when every series on the axis is a rate
+    held as a fraction (loss rate, interest %...), otherwise compact numbers."""
+    rate = (
+        bool(names)
+        and all(_PCT_KEY.search(n) and not _NOT_PCT.search(n) for n in names)
+        and bool(vals)
+        and max(abs(v) for v in vals) <= 10
+    )
+    if not rate:
+        return _fmt_tick
+    return lambda v: f"{v * 100:.0f}%" if abs(v) >= 0.1 or v == 0 else f"{v * 100:.1f}%"
+
+
+def _xlabel(v: Any) -> str:
+    """A category label: ISO dates become 'Jun 20', anything else is shortened."""
+    text = str(v)
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}(?:[T ]00:00:00)?", text):
+        return _fmt_key("Cohort", text)
+    return text[:10]
 
 
 def _fmt_tick(v: float) -> str:
@@ -478,6 +580,7 @@ nav{display:flex;flex-wrap:wrap;gap:4px;padding:16px 24px 0;border-bottom:1px so
 nav button{border:0;background:none;padding:8px 12px;font:inherit;color:var(--mut);cursor:pointer;border-bottom:2px solid transparent}
 nav button[aria-selected=true]{color:var(--fg);border-color:var(--acc);font-weight:600}
 main{padding:16px 24px 48px}section{display:none}section.on{display:block}
+th.n,td.n{text-align:right}.tw.kv{max-width:720px}
 h3{margin:20px 0 8px;font-size:15px}.tw{overflow-x:auto;background:var(--card);border:1px solid var(--line);border-radius:6px}
 table{border-collapse:collapse;width:100%;font-size:12.5px}th,td{padding:5px 9px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}
 th{background:#f0efea;position:sticky;top:0}td.n{text-align:right;font-variant-numeric:tabular-nums}
@@ -493,15 +596,23 @@ document.querySelectorAll('nav button').forEach(x=>x.setAttribute('aria-selected
 document.querySelectorAll('section').forEach(s=>s.classList.toggle('on',s.id===b.dataset.t));});"""
 
 
-def build_share_html(
+def report_tabs(
     model: str, response: dict, inputs: dict | None = None, ltv_calc: dict | None = None
-) -> str:
-    """The full report page for ``model`` from its analyse response."""
+) -> list[tuple[str, str]]:
+    """The report's (tab name, HTML body) list - shared by the HTML and PDF reports."""
     tabs = [("General Inputs", kv(inputs, "Inputs used for this run"))] if inputs else []
     tabs += [
         (name, body or '<p class="muted">Nothing to show for this run.</p>')
         for name, body in TABS[model](response, ltv_calc)
     ]
+    return tabs
+
+
+def build_share_html(
+    model: str, response: dict, inputs: dict | None = None, ltv_calc: dict | None = None
+) -> str:
+    """The full report page for ``model`` from its analyse response."""
+    tabs = report_tabs(model, response, inputs, ltv_calc)
     nav = "".join(
         f'<button data-t="t{i}" aria-selected="{str(i == 0).lower()}">{_esc(n)}</button>'
         for i, (n, _) in enumerate(tabs)

@@ -81,6 +81,7 @@ from export_workbook import (
     _build_rental_export_workbook,
     _build_revolving_export_workbook,
 )
+from report_pdf import build_report_pdf
 from share_html import build_share_html
 import warehouse
 from integrations import (
@@ -1662,7 +1663,15 @@ def _canonical_rows_from_mapping(
     if missing_srcs:
         raise HTTPException(
             status_code=422,
-            detail=f"Mapping references missing source columns: {', '.join(missing_srcs)}",
+            detail=(
+                f"Mapping references missing source columns: {', '.join(missing_srcs)}. "
+                f"This request carried {len(derived_columns or [])} derived column(s)"
+                + (f" ({', '.join(d['name'] for d in derived_columns)})" if derived_columns else "")
+                + f"; the file has {len(raw.columns)} columns. If these were AI-derived "
+                "columns, their formulas were lost (typical of a deal saved before derived "
+                "columns were stored): re-create them under Column Mapping > Ask AI to derive "
+                "a column, then map them again."
+            ),
         )
     # Build the canonical frame by selecting/renaming whole columns - never by
     # materialising Python lists of 3M+ values (the old `raw[src].tolist()` +
@@ -2348,6 +2357,34 @@ def _export_charts_payload(specs: list[ChartSpecBody]) -> list[dict[str, Any]]:
     ]
 
 
+def _lending_derived_data(body: LendingAnalyseBody, processed: pd.DataFrame) -> dict | None:
+    """What the Lending export needs to write derived columns onto 'Data Input'
+    as Excel formulas (see export_workbook._write_derived_data_input), or None.
+    Skipped when a currency conversion was applied: the formulas would read the
+    unconverted source columns."""
+    if not (body.ingest and body.ingest.derivedColumns):
+        return None
+    from .derive_columns import apply_derived_columns
+
+    if (body.generalInputs.currency or "USD").upper() != "USD":
+        return None
+    raw = _get_ingest(body.ingest.ingestId)
+    if raw is None or not processed.index.is_unique:
+        return None
+    derived = _derived_dicts(body.ingest.derivedColumns)
+    full = apply_derived_columns(raw, derived)
+    if not processed.index.isin(full.index).all():
+        return None
+    mapping = body.ingest.mapping
+    return {
+        "frame": full.loc[processed.index],
+        "columns": [
+            {**d, "fields": [f for f, src in mapping.items() if src == d["name"]]} for d in derived
+        ],
+        "field_of_src": {src: f for f, src in mapping.items() if src},
+    }
+
+
 @app.post("/api/export/lending")
 def export_lending(body: LendingAnalyseBody) -> Response:
     """Same request shape as /api/analyse/lending (rows or ingest+mapping),
@@ -2392,6 +2429,9 @@ def export_lending(body: LendingAnalyseBody) -> Response:
         checks=_lending_data_quality_checks(
             c["processed"], c["cohorts"], LENDING_DQ_CONFIG, c["gi"], c["filtered"]
         ),
+        derived_data=_lending_derived_data(body, c["processed"]),
+        summary_cohorts=c["summary_cohorts"],
+        app_layout=True,
     )
     if body.chatHistory:
         xlsx_bytes = _add_chat_history_sheet(xlsx_bytes, body.chatHistory)
@@ -3063,9 +3103,33 @@ def export_revolving(body: RevolvingAnalyseBody) -> Response:
 # LTV choices are the user's LTV-tab dropdowns; the green inputs are filled in
 # here from the analysis, the same way each LTV tab does.
 def _html_response(
-    model: str, result: dict, inputs: dict | None, ltv_calc: dict | None = None
+    model: str,
+    result: dict,
+    inputs: dict | None,
+    ltv_calc: dict | None = None,
+    pdf: bool = False,
+    label: str | None = None,
 ) -> Response:
     ltv_calc = _json_safe(ltv_calc) if ltv_calc else None
+    if pdf:
+        # Same analysis, rendered as the PDF report (screenshots of each tab +
+        # AI explanations, scripts/report_pdf.py). Playwright is blocking, so
+        # this runs in the threadpool like every other sync endpoint.
+        try:
+            content, by_ai = build_report_pdf(model, _json_safe(result), inputs, ltv_calc, label)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Could not build the PDF report: {type(exc).__name__}: {exc}",
+            ) from exc
+        return Response(
+            content=content,
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": f'attachment; filename="SC_Analysis_{model}.pdf"',
+                "X-Report-Explanations": "ai" if by_ai else "standard",
+            },
+        )
     return Response(
         content=build_share_html(model, _json_safe(result), inputs, ltv_calc),
         media_type="text/html; charset=utf-8",
@@ -3074,7 +3138,12 @@ def _html_response(
 
 
 @app.post("/api/export/html/lending")
-def export_html_lending(body: LendingAnalyseBody, ltv: LtvCalcBody | None = None) -> Response:
+def export_html_lending(
+    body: LendingAnalyseBody,
+    ltv: LtvCalcBody | None = None,
+    pdf: bool = False,
+    label: str | None = None,
+) -> Response:
     result = analyse_lending(body)
     ue, ltv_data = result.get("ue") or {}, result.get("ltv") or {}
     use_all = bool(ltv and ltv.includeUnfinishedLoans)
@@ -3087,16 +3156,23 @@ def export_html_lending(body: LendingAnalyseBody, ltv: LtvCalcBody | None = None
             }
         )
     )
-    return _html_response("lending", result, body.generalInputs.model_dump(), ltv_calc)
+    return _html_response("lending", result, body.generalInputs.model_dump(), ltv_calc, pdf, label)
 
 
 @app.post("/api/export/html/rental")
-def export_html_rental(body: RentalAnalyseBody) -> Response:
-    return _html_response("rental", analyse_rental(body), body.generalInputs.model_dump())
+def export_html_rental(
+    body: RentalAnalyseBody, pdf: bool = False, label: str | None = None
+) -> Response:
+    return _html_response("rental", analyse_rental(body), body.generalInputs.model_dump(), pdf=pdf)
 
 
 @app.post("/api/export/html/revolving")
-def export_html_revolving(body: RevolvingAnalyseBody, ltv: LtvCalcBody | None = None) -> Response:
+def export_html_revolving(
+    body: RevolvingAnalyseBody,
+    ltv: LtvCalcBody | None = None,
+    pdf: bool = False,
+    label: str | None = None,
+) -> Response:
     result = analyse_revolving(body)
     perf = result.get("performance") or {}
     avg_term = perf.get("avgTerm")
@@ -3109,7 +3185,9 @@ def export_html_revolving(body: RevolvingAnalyseBody, ltv: LtvCalcBody | None = 
             }
         )
     )
-    return _html_response("revolving", result, body.generalInputs.model_dump(), ltv_calc)
+    return _html_response(
+        "revolving", result, body.generalInputs.model_dump(), ltv_calc, pdf, label
+    )
 
 
 class SuggestMappingBody(BaseModel):

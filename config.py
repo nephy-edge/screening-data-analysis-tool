@@ -25,6 +25,8 @@ _DEFAULTS = {
         "escalation_writeup_max_tokens": 700,
         "chat_assistant_max_tokens": 800,
         "whatif_extract_max_tokens": 200,
+        "report_explanations_max_tokens": 3000,
+        "report_summary_max_tokens": 1200,
         "prompts": {
             "mapping_suggestion": (
                 "You are a data-mapping assistant for a lending/leasing portfolio "
@@ -144,6 +146,64 @@ _DEFAULTS = {
                 "evaluated by the tool on the real data. State the relationship, never a "
                 "value.\n"
                 "- Use no column that isn't listed above."
+            ),
+            "report_tab_explanations": (
+                "You write the explanatory text on each page of a PDF report on a %%MODEL%% "
+                "portfolio screening analysis, for credit investors. You are given the text of "
+                "each tab as it appears in the report, with the figures already formatted.\n"
+                "For EVERY tab return an object with:\n"
+                '- "overview": 2-3 sentences. What the page shows and how to read it.\n'
+                '- "key_points": 2-4 short strings. Each states one finding and quotes its '
+                "figure from the text, for example the headline loss rate against the 95th "
+                "percentile, the cohorts with the highest or lowest loss, which checks flagged "
+                "and how many. Most important first.\n"
+                '- "watch": one sentence on what a credit reviewer should look at next or be '
+                "careful about on this page (a risk, a caveat, a data issue visible in the "
+                "text). Empty string if there is nothing.\n"
+                "Rules:\n"
+                "- Use ONLY figures that appear in the text, copied exactly as written (for "
+                "example 34.2%). Never calculate, estimate, round or invent a number. You may "
+                "say one figure is higher or lower than another.\n"
+                '- A table marked "N rows in total" lists only its first rows, followed by the '
+                'lowest and highest value of each column. Take any highest, lowest or "which '
+                'cohort" statement from those lines, never from the rows listed.\n'
+                "- Other tabs are given for context; you may refer to their figures when they "
+                "help, but say which page they come from.\n"
+                "- Begin with the most important point. UK spelling. Refer to Lendable in the "
+                'third person, never "we" or "us". No contractions.\n'
+                "- Write numbers one to ten in words and 11 and above as digits.\n"
+                "- Plain English, no formulas, no jargon you do not explain.\n"
+                "- If a tab has nothing to show, say so in one sentence and leave key_points "
+                "empty.\n"
+                'Return JSON only: {"explanations": {"<tab name exactly as given>": '
+                '{"overview": "...", "key_points": ["..."], "watch": "..."}}}.'
+            ),
+            "report_executive_summary": (
+                "You write the executive summary page of a PDF report on a %%MODEL%% portfolio "
+                "screening analysis, for credit investors. You are given the text of every tab "
+                "of the report (figures already formatted) and, in a section called COMPUTED "
+                "FACTS, extra figures that were worked out in code.\n"
+                "Return an object with:\n"
+                '- "headline": 2-3 sentences giving the overall picture of the portfolio and '
+                "the single most important point first.\n"
+                '- "findings": 3-5 short strings. Each states one finding and quotes its figure'
+                " (loss rate against the 95th percentile, how the earliest cohorts compare with"
+                " the latest, where losses concentrate, the size and term of the book). Most "
+                "important first.\n"
+                '- "risks": 2-4 short strings. Each states a risk, caveat or data issue a '
+                "credit reviewer should weigh, with the figure behind it (failed or warned data"
+                " checks, thin or immature cohorts, a loss rate close to its 95th percentile, a"
+                " negative margin). Empty list if there is none.\n"
+                "Rules:\n"
+                "- Use ONLY figures that appear in the text or in COMPUTED FACTS, copied "
+                "exactly as written. Never calculate, estimate, round or invent a number. You "
+                "may say one figure is higher or lower than another.\n"
+                '- Say which page a figure comes from when it helps (for example "see Data '
+                'checks"). COMPUTED FACTS is not a page: never cite it, just state the figure.\n'
+                '- UK spelling. Refer to Lendable in the third person, never "we" or "us". No '
+                "contractions. Numbers one to ten in words, 11 and above as digits. Plain "
+                "English, no formulas.\n"
+                'Return JSON only: {"headline": "...", "findings": ["..."], "risks": ["..."]}'
             ),
             "whatif_extract": (
                 "You decide whether an analyst's question to a portfolio screening tool "

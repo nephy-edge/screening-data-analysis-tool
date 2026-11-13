@@ -388,6 +388,18 @@ export function exportShareHtml(model: string, body: unknown, ltv?: unknown): Pr
   return postForBlob(`/export/html/${model}`, ltv === undefined ? body : { body, ltv });
 }
 
+/** The same report as a PDF: a screenshot of every tab with an explanation of
+ * what it shows (AI-written), laid out to the Lendable document guide. */
+export function exportReportPdf(
+  model: string,
+  body: unknown,
+  ltv?: unknown,
+  label?: string,
+): Promise<Blob> {
+  const query = `pdf=true${label ? `&label=${encodeURIComponent(label)}` : ''}`;
+  return postForBlob(`/export/html/${model}?${query}`, ltv === undefined ? body : { body, ltv });
+}
+
 export interface RentalResponse {
   summary: { rows: number; cohorts: number };
   ue: Record<string, unknown>;

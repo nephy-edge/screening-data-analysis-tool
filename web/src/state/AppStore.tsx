@@ -2,7 +2,7 @@ import { createContext, useContext, useMemo, useReducer, type ReactNode } from '
 import {
   askAi,
   createShare,
-  exportShareHtml,
+  exportReportPdf,
   exportLendingWorkbook,
   exportRentalWorkbook,
   exportRevolvingWorkbook,
@@ -856,9 +856,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       }
     };
 
-    // Until the app is deployed a share link can't be opened by anyone else,
-    // so Share downloads a standalone read-only HTML report instead (built
-    // server-side from the same analyse request as the workbook export).
+    // Download report: a PDF with a screenshot of every tab and an explanation
+    // of each (built server-side from the same analyse request as the workbook
+    // export; scripts/report_pdf.py). Takes a while - screenshots plus an AI call.
     const shareHtml = async () => {
       const ingest = buildIngest();
       if (!ingest) {
@@ -888,8 +888,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
               };
       dispatch({ type: 'shareStart' });
       try {
-        const blob = await exportShareHtml(model, body, model === 'lending' || model === 'revolving' ? ltv : undefined);
-        downloadBlob(blob, `SC_Analysis_${model}.html`);
+        const blob = await exportReportPdf(
+          model,
+          body,
+          model === 'lending' || model === 'revolving' ? ltv : undefined,
+          state.dealLabel ?? state.file?.name,
+        );
+        downloadBlob(blob, `SC_Analysis_${model}.pdf`);
         dispatch({ type: 'shareDone', url: null });
       } catch (err) {
         dispatch({ type: 'shareFail', error: err instanceof Error ? err.message : 'Share failed' });

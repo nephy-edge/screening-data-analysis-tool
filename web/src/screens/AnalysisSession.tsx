@@ -2169,7 +2169,7 @@ export function AnalysisSession({
         <Button variant="secondary" onClick={() => void createShareLink()} disabled={state.shareRunning} title="Create a link that opens this deal, as you see it, in the recipient's own session">
           {state.shareRunning ? 'Sharing…' : 'Share'}
         </Button>
-        <Button variant="ghost" onClick={() => void shareHtml()} disabled={state.shareRunning} title="Download a read-only HTML report anyone can open in a browser">
+        <Button variant="ghost" onClick={() => void shareHtml()} disabled={state.shareRunning} title="Download a PDF report: a screenshot of every tab with an explanation of what it shows">
           Download report
         </Button>
         {state.savedAt ? <span className="sd-muted">Saved.</span> : null}
