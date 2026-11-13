@@ -4,8 +4,10 @@ definitions at its foot, and the Lendable template pieces (cover,
 classification/date header, "x / y" footer, disclaimer, copyright)."""
 
 import io
+import os
 import sys
 
+import pytest
 from pypdf import PdfReader
 from test_revolving_analysis import _client
 from test_share_html import _lending_rows
@@ -13,6 +15,23 @@ from test_share_html import _lending_rows
 sys.path.insert(0, "scripts")
 import ai_client  # noqa: E402
 import report_pdf  # noqa: E402
+
+
+def _chromium_installed() -> bool:
+    try:
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as pw:
+            return os.path.exists(pw.chromium.executable_path)
+    except Exception:
+        return False
+
+
+# The PDF is screenshotted by headless Chromium; CI installs it, a dev machine may not.
+pytestmark = pytest.mark.skipif(
+    not _chromium_installed(),
+    reason="Chromium not installed (python -m playwright install chromium)",
+)
 
 BODY = {
     "body": {"rows": _lending_rows(), "generalInputs": {"extractionDate": "2025-06-30"}},
