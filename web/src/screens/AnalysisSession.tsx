@@ -31,7 +31,7 @@ import {
   ReferenceLine,
 } from 'recharts';
 import type { DataGrid, EscalateResult, QualityCheck, SummaryChartRow, UeModelAssumptions, WhatIf } from '../api/engine';
-import { escalateVariance, fetchIngestData } from '../api/engine';
+import { escalateVariance, fetchIngestData, submitFeedback } from '../api/engine';
 import {
   aggregateChartData,
   allColumns,
@@ -1136,7 +1136,11 @@ function LendingUeCohortChart({ rows, title, yCol, yFmt, avg, avgLabel, color }:
   avgLabel: string;
   color: string;
 }) {
-  const chart = rows.map((r) => ({ Cohort: String(r.Cohort), value: num(r[yCol]) })).filter((r) => r.value !== null);
+  // The engine serializes Cohort as a full ISO timestamp ("2023-07-01T00:00:00");
+  // trim it to "YYYY-MM" so the axis stays readable, like the other cohort charts.
+  const chart = rows
+    .map((r) => ({ Cohort: String(r.Cohort).slice(0, 7), value: num(r[yCol]) }))
+    .filter((r) => r.value !== null);
   if (chart.length === 0) return null;
   return (
     <div className="sd-card">
@@ -1504,8 +1508,11 @@ function LendingUeModelTab() {
     value: number,
     onChange: (v: number) => void,
   ) => (
-    <label>
-      <div className="sd-muted">{label}</div>
+    // Flex column with the label taking the spare height: grid rows stretch to
+    // the tallest cell, so every input in the row lines up at the bottom even
+    // when one label wraps to two lines and another doesn't.
+    <label style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
+      <div className="sd-muted" style={{ flex: 1 }}>{label}</div>
       <Input
         type="number"
         min={0}
@@ -1666,6 +1673,12 @@ function renderChart(
   opts: ChartRenderOpts = {},
 ) {
   const showLegend = seriesNames.length > 1;
+  // Custom-chart X values can be raw ISO timestamps (the "Chart Data" source's
+  // Cohort is "2023-07-01T00:00:00"); drop the time so ticks read as dates.
+  // Callers that pass their own formatter (the Cohorts tab) keep it.
+  const xTickFormat =
+    opts.xTickFormat ??
+    ((v: unknown) => (/^\d{4}-\d{2}-\d{2}T/.test(String(v)) ? String(v).slice(0, 10) : String(v)));
   const xAxisLabel = opts.xLabel
     ? { value: opts.xLabel, position: 'insideBottom' as const, offset: -5, fontSize: 11 }
     : undefined;
@@ -1682,7 +1695,7 @@ function renderChart(
           type="category"
           name={card.xCol}
           tick={{ fontSize: 11, fill: '#666' }}
-          tickFormatter={opts.xTickFormat}
+          tickFormatter={xTickFormat}
           label={xAxisLabel}
         />
         <YAxis
@@ -1711,7 +1724,7 @@ function renderChart(
       <XAxis
         dataKey={card.xCol}
         tick={{ fontSize: 11, fill: '#666' }}
-        tickFormatter={opts.xTickFormat}
+        tickFormatter={xTickFormat}
         label={xAxisLabel}
       />
       <YAxis tick={{ fontSize: 11, fill: '#666' }} tickFormatter={opts.yTickFormat} label={yAxisLabel} />
@@ -1915,6 +1928,88 @@ function WhatIfBanner({ whatif }: { whatif: WhatIf }) {
   );
 }
 
+const FEEDBACK_MODEL = { lending: 'Lending', rental: 'Rental', revolving: 'Revolving' } as const;
+
+function FeedbackTab() {
+  const { state, dispatch } = useAppStore();
+  // In the store, not useState: leaving the tab unmounts it and lost the draft.
+  const { message, severity } = state.feedbackDraft;
+  // Pre-filled with the same label Save uses until the user edits it.
+  const deal = state.feedbackDraft.deal ?? state.dealLabel ?? '';
+  const setDraft = (draft: Partial<typeof state.feedbackDraft>) =>
+    dispatch({ type: 'setFeedbackDraft', draft: { ...state.feedbackDraft, ...draft } });
+  const [sending, setSending] = useState(false);
+  const [sent, setSent] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const send = async () => {
+    if (!message.trim() || sending) return;
+    setSending(true);
+    setError(null);
+    try {
+      await submitFeedback({ message: message.trim(), model: FEEDBACK_MODEL[state.modelKey], severity, deal: deal.trim() });
+      setDraft({ message: '' });
+      setSent(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Couldn't send your feedback.");
+    } finally {
+      setSending(false);
+    }
+  };
+
+  return (
+    <div className="sd-card">
+      <h2 className="sd-h2">Feedback</h2>
+      <p className="sd-muted">
+        Something wrong, confusing or missing? Tell us. Your email and the current model are recorded with it.
+      </p>
+      {sent ? <Alert tone="success">Thanks - your feedback has been recorded.</Alert> : null}
+      {error ? <Alert tone="error">{error}</Alert> : null}
+      <div className="sd-field" style={{ marginTop: 12 }}>
+        <span>Deal</span>
+        <Input
+          value={deal}
+          onChange={(e) => setDraft({ deal: e.target.value })}
+          placeholder="Deal name"
+          aria-label="Deal"
+          maxLength={200}
+          disabled={sending}
+        />
+      </div>
+      <div className="sd-field" style={{ marginTop: 12 }}>
+        <span>What happened, or what would you like?</span>
+        <textarea
+          className="sd-input"
+          rows={5}
+          style={{ width: '100%', resize: 'vertical' }}
+          maxLength={4000}
+          value={message}
+          onChange={(e) => {
+            setDraft({ message: e.target.value });
+            setSent(false);
+          }}
+          disabled={sending}
+        />
+      </div>
+      <div className="sd-actions" style={{ marginTop: 12 }}>
+        <Select
+          value={severity}
+          aria-label="Severity"
+          onChange={(e) => setDraft({ severity: e.target.value as 'Low' | 'Medium' | 'High' })}
+          disabled={sending}
+        >
+          <option value="Low">Severity: Low</option>
+          <option value="Medium">Severity: Medium</option>
+          <option value="High">Severity: High</option>
+        </Select>
+        <Button onClick={() => void send()} disabled={sending || !message.trim()}>
+          {sending ? 'Sending…' : 'Send feedback'}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 function AiTab() {
   const { state, askAiQuestion } = useAppStore();
   const [question, setQuestion] = useState('');
@@ -1994,6 +2089,7 @@ export function AnalysisSession({
     { id: 'ue', label: 'Unit Economics' },
     { id: 'viz', label: 'Custom Visualizations' },
     { id: 'ai', label: 'Ask AI' },
+    { id: 'feedback', label: 'Feedback' },
   ];
   const rentalTabs = [
     { id: 'summary', label: 'Summary' },
@@ -2003,6 +2099,7 @@ export function AnalysisSession({
     { id: 'general', label: 'General Analysis' },
     { id: 'viz', label: 'Custom Visualizations' },
     { id: 'ai', label: 'Ask AI' },
+    { id: 'feedback', label: 'Feedback' },
   ];
   const revolvingTabs = [
     { id: 'revSummary', label: 'Summary' },
@@ -2012,6 +2109,7 @@ export function AnalysisSession({
     { id: 'revUe', label: 'Unit Economics' },
     { id: 'viz', label: 'Custom Viz' },
     { id: 'ai', label: 'Ask AI' },
+    { id: 'feedback', label: 'Feedback' },
   ];
   const tabs = isRevolving ? revolvingTabs : isRental ? rentalTabs : lendingTabs;
   const [tab, setTab] = useState<string>(tabs[0].id);
@@ -2038,6 +2136,7 @@ export function AnalysisSession({
       {tab === 'general' && <GeneralAnalysisTab />}
       {tab === 'viz' && <VizTab />}
       {tab === 'ai' && <AiTab />}
+      {tab === 'feedback' && <FeedbackTab />}
       {tab === 'revSummary' && <RevolvingSummaryTab />}
       {tab === 'revPerformance' && <RevolvingPerformanceTab />}
       {tab === 'revLtv' && <RevolvingLtvTab />}
@@ -2070,7 +2169,7 @@ export function AnalysisSession({
         <Button variant="secondary" onClick={() => void createShareLink()} disabled={state.shareRunning} title="Create a link that opens this deal, as you see it, in the recipient's own session">
           {state.shareRunning ? 'Sharing…' : 'Share'}
         </Button>
-        <Button variant="ghost" onClick={() => void shareHtml()} disabled={state.shareRunning} title="Download a read-only HTML report anyone can open in a browser">
+        <Button variant="ghost" onClick={() => void shareHtml()} disabled={state.shareRunning} title="Download a PDF report: a screenshot of every tab with an explanation of what it shows">
           Download report
         </Button>
         {state.savedAt ? <span className="sd-muted">Saved.</span> : null}

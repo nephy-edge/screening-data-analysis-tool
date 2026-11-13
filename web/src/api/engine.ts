@@ -388,6 +388,18 @@ export function exportShareHtml(model: string, body: unknown, ltv?: unknown): Pr
   return postForBlob(`/export/html/${model}`, ltv === undefined ? body : { body, ltv });
 }
 
+/** The same report as a PDF: a screenshot of every tab with an explanation of
+ * what it shows (AI-written), laid out to the Lendable document guide. */
+export function exportReportPdf(
+  model: string,
+  body: unknown,
+  ltv?: unknown,
+  label?: string,
+): Promise<Blob> {
+  const query = `pdf=true${label ? `&label=${encodeURIComponent(label)}` : ''}`;
+  return postForBlob(`/export/html/${model}?${query}`, ltv === undefined ? body : { body, ltv });
+}
+
 export interface RentalResponse {
   summary: { rows: number; cohorts: number };
   ue: Record<string, unknown>;
@@ -1058,4 +1070,14 @@ export function importGdriveFile(fileId: string): Promise<IngestResponse> {
  * it as a normal ingest. */
 export function importGdriveLink(url: string): Promise<IngestResponse> {
   return post<IngestResponse>('/gdrive-link/import', { url });
+}
+
+/** In-app feedback - appended to the tracker sheet's Feedback tab. */
+export function submitFeedback(body: {
+  message: string;
+  model: 'Lending' | 'Rental' | 'Revolving' | 'General';
+  severity: 'Low' | 'Medium' | 'High';
+  deal: string;
+}): Promise<{ ok: boolean }> {
+  return request('/feedback', { method: 'POST', body, errorPrefix: 'Feedback' });
 }

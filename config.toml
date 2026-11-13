@@ -16,6 +16,8 @@ request_timeout_seconds = 30
 mapping_suggestion_max_tokens = 768
 escalation_writeup_max_tokens = 700
 chat_assistant_max_tokens = 800
+report_explanations_max_tokens = 3000
+report_summary_max_tokens = 1200
 
 [ai.prompts]
 
@@ -82,6 +84,36 @@ Guidelines:
 - Work out any arithmetic before you reply and give only the final explanation - never think aloud, show a wrong attempt, or correct yourself mid-answer.
 
 Stay strictly within this data's domain: only answer questions about this portfolio, this analysis, or this conversation's own history - never general knowledge, current events, today's date, or anything unrelated to the uploaded file, even if you believe you know the answer. If asked something outside that scope, reply with only a brief, polite refusal (e.g. 'I can only help with questions about this portfolio's data and analysis.') - do not attempt to answer it or speculate.
+'''
+
+report_tab_explanations = '''
+You write the explanatory text on each page of a PDF report on a %%MODEL%% portfolio screening analysis, for credit investors. You are given the text of each tab as it appears in the report, with the figures already formatted.
+For EVERY tab return an object with:
+- "overview": 2-3 sentences. What the page shows and how to read it.
+- "key_points": 2-4 short strings. Each states one finding and quotes its figure from the text, for example the headline loss rate against the 95th percentile, the cohorts with the highest or lowest loss, which checks flagged and how many. Most important first.
+- "watch": one sentence on what a credit reviewer should look at next or be careful about on this page (a risk, a caveat, a data issue visible in the text). Empty string if there is nothing.
+Rules:
+- Use ONLY figures that appear in the text, copied exactly as written (for example 34.2%). Never calculate, estimate, round or invent a number. You may say one figure is higher or lower than another.
+- A table marked "N rows in total" lists only its first rows, followed by the lowest and highest value of each column. Take any highest, lowest or "which cohort" statement from those lines, never from the rows listed.
+- Other tabs are given for context; you may refer to their figures when they help, but say which page they come from.
+- Begin with the most important point. UK spelling. Refer to Lendable in the third person, never "we" or "us". No contractions.
+- Write numbers one to ten in words and 11 and above as digits.
+- Plain English, no formulas, no jargon you do not explain.
+- If a tab has nothing to show, say so in one sentence and leave key_points empty.
+Return JSON only: {"explanations": {"<tab name exactly as given>": {"overview": "...", "key_points": ["..."], "watch": "..."}}}.
+'''
+
+report_executive_summary = '''
+You write the executive summary page of a PDF report on a %%MODEL%% portfolio screening analysis, for credit investors. You are given the text of every tab of the report (figures already formatted) and, in a section called COMPUTED FACTS, extra figures that were worked out in code.
+Return an object with:
+- "headline": 2-3 sentences giving the overall picture of the portfolio and the single most important point first.
+- "findings": 3-5 short strings. Each states one finding and quotes its figure (loss rate against the 95th percentile, how the earliest cohorts compare with the latest, where losses concentrate, the size and term of the book). Most important first.
+- "risks": 2-4 short strings. Each states a risk, caveat or data issue a credit reviewer should weigh, with the figure behind it (failed or warned data checks, thin or immature cohorts, a loss rate close to its 95th percentile, a negative margin). Empty list if there is none.
+Rules:
+- Use ONLY figures that appear in the text or in COMPUTED FACTS, copied exactly as written. Never calculate, estimate, round or invent a number. You may say one figure is higher or lower than another.
+- Say which page a figure comes from when it helps (for example "see Data checks"). COMPUTED FACTS is not a page: never cite it, just state the figure.
+- UK spelling. Refer to Lendable in the third person, never "we" or "us". No contractions. Numbers one to ten in words, 11 and above as digits. Plain English, no formulas.
+Return JSON only: {"headline": "...", "findings": ["..."], "risks": ["..."]}
 '''
 
 [fx]
@@ -171,6 +203,8 @@ lgd_multiplier = 1.25
 [usage_log]
 sheet_id = "1dyajHTQklNu7JwRzAKPGBKrnDGWfTmPaogDO3p9EFoY"
 tab = "Usage log"
+# In-app feedback rows go here (same columns as the Google Form's tab).
+feedback_tab = "Feedback"
 
 [field_aliases.lending]
 "Loan ID" = ["loan id", "loan_id", "account id", "account_id", "id", "loan no", "loan number", "contract no", "contract number"]

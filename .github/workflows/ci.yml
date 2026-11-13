@@ -17,6 +17,11 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt -r requirements-dev.txt
 
+      - name: Install Chromium for the PDF report tests
+        # scripts/report_pdf.py screenshots the report with headless Chromium
+        # (Playwright); the browser binary is not part of the pip package.
+        run: python -m playwright install --with-deps chromium
+
       - name: Ruff check
         run: ruff check .
 

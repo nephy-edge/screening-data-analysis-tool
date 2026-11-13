@@ -2,7 +2,7 @@ import { createContext, useContext, useMemo, useReducer, type ReactNode } from '
 import {
   askAi,
   createShare,
-  exportShareHtml,
+  exportReportPdf,
   exportLendingWorkbook,
   exportRentalWorkbook,
   exportRevolvingWorkbook,
@@ -77,6 +77,9 @@ export interface AppState {
    * fields mean) - sent to the AI for mapping auto-fill and chat, mirroring
    * app.py's "Additional context for the AI" text area. */
   analysisContext: string;
+  /** Unsent Feedback-tab draft, kept here so switching results tabs (which
+   * unmounts the tab) doesn't wipe it. Session-only, never saved. */
+  feedbackDraft: { message: string; severity: 'Low' | 'Medium' | 'High'; deal: string | null };
   /** Supporting documents (PDF/Excel/Word/text) uploaded alongside the
    * notes above, already extracted to text - see DataInputScreen.tsx's
    * addContextDocs. Session-only, like app.py's context_documents: not
@@ -126,6 +129,7 @@ type Action =
   | { type: 'signOut' }
   | { type: 'setFile'; file: RawFile | null }
   | { type: 'setAnalysisContext'; value: string }
+  | { type: 'setFeedbackDraft'; draft: AppState['feedbackDraft'] }
   | { type: 'setContextDocuments'; documents: ContextDocument[] }
   | { type: 'setDerivedColumns'; columns: DerivedColumn[] }
   | { type: 'setMapping'; fieldKey: string; sourceColumn: string | null }
@@ -161,6 +165,7 @@ const initialState: AppState = {
   auth: { user: null, gdrive: false },
   file: null,
   analysisContext: '',
+  feedbackDraft: { message: '', severity: 'Low', deal: null },
   contextDocuments: [],
   mappings: [],
   derivedColumns: [],
@@ -246,6 +251,8 @@ function reducer(state: AppState, action: Action): AppState {
       };
     case 'setAnalysisContext':
       return { ...state, analysisContext: action.value };
+    case 'setFeedbackDraft':
+      return { ...state, feedbackDraft: action.draft };
     case 'setContextDocuments':
       return { ...state, contextDocuments: action.documents };
     case 'setDerivedColumns':
@@ -849,9 +856,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       }
     };
 
-    // Until the app is deployed a share link can't be opened by anyone else,
-    // so Share downloads a standalone read-only HTML report instead (built
-    // server-side from the same analyse request as the workbook export).
+    // Download report: a PDF with a screenshot of every tab and an explanation
+    // of each (built server-side from the same analyse request as the workbook
+    // export; scripts/report_pdf.py). Takes a while - screenshots plus an AI call.
     const shareHtml = async () => {
       const ingest = buildIngest();
       if (!ingest) {
@@ -881,8 +888,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
               };
       dispatch({ type: 'shareStart' });
       try {
-        const blob = await exportShareHtml(model, body, model === 'lending' || model === 'revolving' ? ltv : undefined);
-        downloadBlob(blob, `SC_Analysis_${model}.html`);
+        const blob = await exportReportPdf(
+          model,
+          body,
+          model === 'lending' || model === 'revolving' ? ltv : undefined,
+          state.dealLabel ?? state.file?.name,
+        );
+        downloadBlob(blob, `SC_Analysis_${model}.pdf`);
         dispatch({ type: 'shareDone', url: null });
       } catch (err) {
         dispatch({ type: 'shareFail', error: err instanceof Error ? err.message : 'Share failed' });

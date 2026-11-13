@@ -720,3 +720,89 @@ def apply_derived_columns(df: pd.DataFrame, derived_columns: list) -> pd.DataFra
         out[name] = value.replace([np.inf, -np.inf], np.nan)
         seen[name] = out[name]
     return out
+
+
+# --------------------------------------------------------------------------
+# Excel formula emission (for the workbook export)
+# --------------------------------------------------------------------------
+
+_ROW_TOKEN = "{r}"
+_RANGE_FUNCS = {"SUM", "COUNT", "AVERAGE", "SUMIF", "SUMIFS", "COUNTIF", "COUNTIFS"}
+_RANGE_FUNCS |= {"AVERAGEIF", "AVERAGEIFS"}
+_BOOL_ROOTS = {"AND", "OR", "NOT"}
+
+
+def _xl(node, cell, rng) -> str:
+    kind = node[0]
+    if kind == "num":
+        v = node[1]
+        return str(int(v)) if v == int(v) else repr(v)
+    if kind == "str":
+        return '"' + node[1].replace('"', '""') + '"'
+    if kind == "bool":
+        return "TRUE" if node[1] else "FALSE"
+    if kind == "col":
+        return cell(node[1])
+    if kind == "neg":
+        return f"(-{_xl(node[1], cell, rng)})"
+    if kind == "cmp":
+        return f"({_xl(node[2], cell, rng)}{node[1]}{_xl(node[3], cell, rng)})"
+    if kind == "binop":
+        a, b = _xl(node[2], cell, rng), _xl(node[3], cell, rng)
+        # The engine yields blank on a zero divisor; Excel would show #DIV/0!.
+        return f'IFERROR({a}/{b},"")' if node[1] == "/" else f"({a}{node[1]}{b})"
+    name, args = node[1], node[2]
+
+    def r(n):  # a column used as a range argument
+        if n[0] != "col":
+            raise FormulaError(f"{name} needs a column here, which Excel export can't mirror.")
+        return rng(n[1])
+
+    if name in _RANGE_FUNCS:
+        parts: list[str] = []
+        pair_from = 1 if name in ("SUMIFS", "AVERAGEIFS") else 0
+        if name in ("SUM", "COUNT", "AVERAGE"):
+            parts = [r(args[0])]
+        elif name in ("SUMIF", "AVERAGEIF"):
+            parts = [r(args[0]), _xl(args[1], cell, rng)] + ([r(args[2])] if len(args) > 2 else [])
+        else:
+            if pair_from:
+                parts.append(r(args[0]))
+            i = pair_from
+            while i < len(args):
+                if i + 1 >= len(args):
+                    # SUMIFS(X, DPD>90): fold the lone condition into a pair.
+                    c = args[i]
+                    if c[0] != "cmp" or c[2][0] != "col" or c[3][0] not in ("num", "str"):
+                        raise FormulaError("Unpaired condition can't be mirrored in Excel.")
+                    parts += [rng(c[2][1]), '"' + c[1] + str(c[3][1]) + '"']
+                    break
+                parts += [r(args[i]), _xl(args[i + 1], cell, rng)]
+                i += 2
+        return f"{name}({','.join(parts)})"
+    if name in ("MIN", "MAX") and len(args) == 1 and args[0][0] == "col":
+        return f"{name}({rng(args[0][1])})"
+    ev = [_xl(a, cell, rng) for a in args]
+    if name == "IF":
+        return f"IF({ev[0]},{ev[1]},{ev[2] if len(ev) > 2 else 0})"
+    if name == "ROUND" and len(ev) == 1:
+        return f"ROUND({ev[0]},0)"
+    if name == "DATEDIF" and len(ev) == 2:
+        return f'DATEDIF({ev[0]},{ev[1]},"D")'
+    return f"{name}({','.join(ev)})"
+
+
+def excel_formula(formula: str, cell, rng) -> tuple[str, bool]:
+    """Translate a derived-column formula to an Excel formula template.
+
+    ``cell(name)`` returns the same-row cell reference for a column (use "{r}"
+    as the row placeholder, e.g. "E{r}"); ``rng(name)`` returns a whole-column
+    range for aggregate arguments. Returns (template starting with "=",
+    is_date). Raises FormulaError for anything Excel can't mirror, so the
+    caller can fall back to static values."""
+    node = _parse_formula(formula)
+    text = _xl(node, cell, rng)
+    if node[0] in ("cmp", "bool") or (node[0] == "func" and node[1] in _BOOL_ROOTS):
+        text = f"IF({text},1,0)"  # the engine stores booleans as 1/0
+    is_date = node[0] == "func" and node[1] in ("EDATE", "EOMONTH", "DATEVALUE", "TODAY")
+    return "=" + text, is_date

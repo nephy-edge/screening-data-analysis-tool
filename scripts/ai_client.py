@@ -501,3 +501,71 @@ def _ask_data_chatbot(question: str, context: str, history: list) -> str:
     )
     resp.raise_for_status()
     return resp.json()["choices"][0]["message"]["content"]
+
+
+def _explain_report_tabs(model_title: str, tabs: dict) -> dict:
+    """{tab name: {"overview", "key_points", "watch"}} for the PDF report, from
+    each tab's on-page text (already-computed aggregates, never loan rows). The
+    model only narrates the figures it is given. Returns {} on no API key or
+    any unusable reply so the caller can fall back to its fixed descriptions."""
+    if not _get_deepinfra_api_key() or not tabs:
+        return {}
+    system_prompt = app_config.render_prompt(
+        app_config.AI_PROMPTS["report_tab_explanations"], model=model_title
+    ).strip()
+    user = ("\n\n").join(f"=== TAB: {name} ===\n{text}" for name, text in tabs.items())
+    try:
+        parsed = _chat_json(system_prompt, user, app_config.AI["report_explanations_max_tokens"])
+    except (requests.RequestException, ValueError, KeyError):
+        return {}
+    found = parsed.get("explanations") if isinstance(parsed, dict) else None
+    if not isinstance(found, dict):
+        return {}
+    out = {}
+    for name, v in found.items():
+        if name not in tabs:
+            continue
+        if isinstance(v, str):  # older single-paragraph reply
+            v = {"overview": v}
+        if not isinstance(v, dict) or not str(v.get("overview", "")).strip():
+            continue
+        points = v.get("key_points")
+        out[name] = {
+            "overview": str(v["overview"]).strip(),
+            "key_points": [str(p).strip() for p in points if str(p).strip()][:4]
+            if isinstance(points, list)
+            else [],
+            "watch": str(v.get("watch") or "").strip(),
+        }
+    return out
+
+
+def _executive_summary(model_title: str, tabs: dict, facts: str) -> dict:
+    """{"headline", "findings", "risks"} for the PDF's executive summary page,
+    from every tab's on-page text plus ``facts`` (figures worked out in code).
+    The model only narrates figures it is given. {} on no API key or any
+    unusable reply so the caller can show its figures-only fallback."""
+    if not _get_deepinfra_api_key() or not tabs:
+        return {}
+    system_prompt = app_config.render_prompt(
+        app_config.AI_PROMPTS["report_executive_summary"], model=model_title
+    ).strip()
+    user = ("\n\n").join(f"=== TAB: {name} ===\n{text}" for name, text in tabs.items())
+    if facts:
+        user += "\n\n=== COMPUTED FACTS ===\n" + facts
+    try:
+        parsed = _chat_json(system_prompt, user, app_config.AI["report_summary_max_tokens"])
+    except (requests.RequestException, ValueError, KeyError):
+        return {}
+    if not isinstance(parsed, dict) or not str(parsed.get("headline", "")).strip():
+        return {}
+
+    def _list(key):
+        v = parsed.get(key)
+        return [str(x).strip() for x in v if str(x).strip()] if isinstance(v, list) else []
+
+    return {
+        "headline": str(parsed["headline"]).strip(),
+        "findings": _list("findings")[:5],
+        "risks": _list("risks")[:4],
+    }
