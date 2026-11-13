@@ -37,6 +37,17 @@ WORKDIR /app
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
+# Headless Chromium for the PDF report (scripts/report_pdf.py screenshots every
+# tab with Playwright). Unlike the Streamlit image this one DOES need apt: the
+# browser links against system libraries (nss, fonts...), which --with-deps
+# installs. Done as root, into a fixed path the `app` user can read, and
+# --only-shell keeps it to the small headless shell. The pip package pins the
+# browser build, so this stays in step with requirements.txt.
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+RUN python -m playwright install --with-deps --only-shell chromium \
+ && chmod -R a+rX /ms-playwright \
+ && rm -rf /var/lib/apt/lists/*
+
 # Same Python "core" the Streamlit image ships (web_api imports these too):
 # app-level modules + scripts + rental_and_subscription (load-bearing layout).
 COPY app.py theme.py config.py config.toml ./
