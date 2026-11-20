@@ -15,6 +15,10 @@ import type { ModelKey } from './state/types';
 
 type Step = 'input' | 'mapping' | 'inputs' | 'analysis' | 'jsonUpload';
 
+// Rental & Subscription is hidden from the deployed app while it is being
+// finished. Shown in local dev, or in a build with VITE_SHOW_RENTAL=true.
+const SHOW_RENTAL = import.meta.env.DEV || import.meta.env.VITE_SHOW_RENTAL === 'true';
+
 const MODEL_LABELS: Record<ModelKey, string> = {
   lending: 'Lending',
   rental: 'Rental & Subscription',
@@ -115,7 +119,7 @@ function Shell() {
               onChange={(e) => dispatch({ type: 'toggleModel', modelKey: e.target.value as ModelKey })}
             >
               <option value="lending">Lending</option>
-              <option value="rental">Rental &amp; Subscription</option>
+              {SHOW_RENTAL && <option value="rental">Rental &amp; Subscription</option>}
               <option value="revolving">Revolving Lending</option>
             </Select>
           </div>
