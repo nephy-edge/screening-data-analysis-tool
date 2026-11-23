@@ -134,7 +134,11 @@ async function request<T>(
   });
   if (!res.ok) {
     const detail = (await res.json().catch(() => null)) as AnalysisEngineError | null;
-    throw new Error(detail?.detail ?? `${opts.errorPrefix ?? 'Request'} failed (${res.status})`);
+    const what = opts.errorPrefix ?? 'Request';
+    // Server crashes (5xx) carry a "kind of problem. Technical details: ..."
+    // message - name the step that failed in front of it.
+    if (detail?.detail && res.status >= 500) throw new Error(`${what} failed: ${detail.detail}`);
+    throw new Error(detail?.detail ?? `${what} failed (${res.status})`);
   }
   return (opts.blob ? res.blob() : res.json()) as Promise<T>;
 }
