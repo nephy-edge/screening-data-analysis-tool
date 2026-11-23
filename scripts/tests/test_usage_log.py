@@ -142,7 +142,7 @@ def _inline(log_call, monkeypatch):
 
     def run(*a, **k):
         with monkeypatch.context() as mp:
-            mp.setattr(usage_log.threading, "Thread", lambda target, args, daemon: _InlineThread(target, args, daemon))
+            mp.setattr(usage_log.threading, "Thread", _InlineThread)
             log_call(*a, **k)
 
     return run
