@@ -25,6 +25,7 @@ import secrets
 import sys
 import threading
 import time
+import traceback
 import typing
 import uuid
 from pathlib import Path
@@ -612,7 +613,17 @@ async def _require_session_middleware(request: Request, call_next):
     ):
         return JSONResponse({"detail": "Not signed in."}, status_code=401)
     started = time.monotonic()
-    response = await call_next(request)
+    error = ""
+    try:
+        response = await call_next(request)
+    except Exception as exc:
+        # An unhandled crash used to skip the usage log entirely and reach the
+        # user as a bare "failed (500)". Print the full trace for the server
+        # log (CloudWatch), record a short summary in the tracker, and tell
+        # the user what broke.
+        traceback.print_exc()
+        error = usage_log.summarise_error(exc)
+        response = JSONResponse({"detail": usage_log.describe_error(exc)}, status_code=500)
     session = _read_react_session(request)
     usage_log.log_call(
         path,
@@ -620,6 +631,7 @@ async def _require_session_middleware(request: Request, call_next):
         session["email"] if session else None,
         response.status_code,
         time.monotonic() - started,
+        error,
     )
     return response
 
@@ -1050,7 +1062,7 @@ def _parse_upload(
     that same file - openpyxl's slowness scales badly with workbook size
     since it eagerly builds an in-memory object model of the whole file."""
     if name.lower().endswith(".csv"):
-        return pd.read_csv(io.BytesIO(file_bytes)), []
+        return _drop_blank_rows(pd.read_csv(io.BytesIO(file_bytes))), []
     xls = pd.ExcelFile(io.BytesIO(file_bytes), engine="calamine")
     pickable = [s for s in xls.sheet_names if s != "_App Session"]
     if sheet is not None and sheet not in pickable:
@@ -1071,7 +1083,21 @@ def _parse_upload(
             ):
                 df = xls.parse(sheet, header=i)
                 break
-    return df, pickable
+    return _drop_blank_rows(df), pickable
+
+
+def _drop_blank_rows(df: pd.DataFrame) -> pd.DataFrame:
+    """Drop rows with nothing in them. The SC templates pre-fill helper
+    formulas (Reached T+n?, Cohort, Term) far below the data; their cached
+    value on an empty row is "", so those rows used to count as loans with
+    no dates (45k phantom loans on one real tape) and crashed the export."""
+    blank = df.isna()
+    for col in df.columns:
+        s = df[col]
+        if s.dtype == object or pd.api.types.is_string_dtype(s):
+            blank[col] = blank[col] | s.astype(str).str.strip().eq("")
+    keep = ~blank.all(axis=1)
+    return df if keep.all() else df[keep].reset_index(drop=True)
 
 
 def _frame_to_records(df: pd.DataFrame) -> list[dict[str, Any]]:

@@ -1,15 +1,20 @@
 """Append one row per tracked API call to the usage-tracker Google Sheet.
 
-Metadata only (who, what, status, how long) - never tape contents. Writes go
+Metadata only (who, what, status, how long) - never tape contents. A failed
+call (5xx) also gets a one-line error summary in column H (exception type,
+where it was raised, and the message, cut to 300 characters - a message can
+quote a cell value, which is why it is kept short). Writes go
 through the existing service account (the sheet must be shared with its
 client_email as Editor) on a daemon thread, and every failure is swallowed:
 logging must never slow down or break a user's run. Only the deployed app
 (Cognito configured) logs, so local/dev runs never reach the tracker.
 """
 
+import os
 import re
 import threading
 import time
+import traceback
 from datetime import UTC, datetime
 
 import cognito
@@ -40,7 +45,48 @@ def _access_token() -> str:
         return _token["access_token"]
 
 
-def _row(path: str, user: str | None, status: int, seconds: float) -> list:
+ERROR_MAX_CHARS = 300
+
+
+def summarise_error(exc: BaseException) -> str:
+    """'ValueError at export_workbook.py:1234 (_write_x): message' - enough to
+    find the bug from the tracker without the full traceback."""
+    frames = traceback.extract_tb(exc.__traceback__)
+    # Prefer the deepest frame in this app's code over pandas/library internals.
+    ours = [f for f in frames if f.filename.endswith(".py") and "site-packages" not in f.filename]
+    frames = ours or frames
+    where = ""
+    if frames:
+        f = frames[-1]
+        where = f" at {os.path.basename(f.filename)}:{f.lineno} ({f.name})"
+    text = f"{type(exc).__name__}{where}: {exc}"
+    return text if len(text) <= ERROR_MAX_CHARS else text[: ERROR_MAX_CHARS - 3] + "..."
+
+
+def error_category(exc: BaseException) -> str:
+    """Plain-English kind of failure for the user's error banner."""
+    msg = str(exc).lower()
+    if "nattype" in msg or "nat" == msg or "timezone" in msg or "date" in msg:
+        return "A date in the data could not be handled (for example a blank or unusual date)"
+    if isinstance(exc, MemoryError):
+        return "The file is too large for the server to process"
+    if isinstance(exc, KeyError):
+        return "A column the calculation needs is missing"
+    if isinstance(exc, ZeroDivisionError):
+        return "A calculation divided by zero (for example a cohort with no principal)"
+    if isinstance(exc, TypeError) or "could not convert" in msg or "illegal" in msg:
+        return "A column has the wrong type of data (for example text where a number is expected)"
+    if isinstance(exc, ValueError):
+        return "A value in the data could not be processed"
+    return "An unexpected error in the app"
+
+
+def describe_error(exc: BaseException) -> str:
+    """User-facing message: the kind of problem, then the technical summary."""
+    return f"{error_category(exc)}. Technical details: {summarise_error(exc)}"
+
+
+def _row(path: str, user: str | None, status: int, seconds: float, error: str = "") -> list:
     parts = path.removeprefix("/api/").split("/")
     action = parts[0]
     model = next((p for p in parts[1:] if p in ("lending", "rental", "revolving")), "")
@@ -52,6 +98,7 @@ def _row(path: str, user: str | None, status: int, seconds: float) -> list:
         path,
         status,
         round(seconds, 2),
+        error,
     ]
 
 
@@ -131,7 +178,9 @@ def _safe_append(row: list) -> None:
         pass
 
 
-def log_call(path: str, method: str, user: str | None, status: int, seconds: float) -> None:
+def log_call(
+    path: str, method: str, user: str | None, status: int, seconds: float, error: str = ""
+) -> None:
     if (
         method != "POST"
         or not path.startswith(TRACKED_PREFIXES)
@@ -141,5 +190,5 @@ def log_call(path: str, method: str, user: str | None, status: int, seconds: flo
     ):
         return
     threading.Thread(
-        target=_safe_append, args=(_row(path, user, status, seconds),), daemon=True
+        target=_safe_append, args=(_row(path, user, status, seconds, error),), daemon=True
     ).start()

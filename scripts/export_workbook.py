@@ -9,6 +9,8 @@ against a client's original file."""
 # ruff: noqa: E501
 
 import io
+from copy import copy
+from typing import Any
 import json
 import re
 from datetime import datetime
@@ -198,6 +200,7 @@ _PCT_RE = re.compile(
 _MONEY_RE = re.compile(r"principal|interest|fee|paid|due|gbv|amount|revenue|value|size", re.I)
 _TERM_RE = re.compile(r"term|days", re.I)
 _MAX_FORMAT_ROWS = 250_000  # beyond this only headers/widths are styled
+_FAST_STYLE_ROWS = 2_000  # beyond this, rows copy the first data row's style
 
 # Lendable style guide (template-guide skill): green header #155B54, dark-grey
 # accent #9E9E9E, Proxima Nova, 1dp numbers (interest rates 2dp), dd mon yy dates.
@@ -221,11 +224,28 @@ def _style_workbook(wb, skip=("_App Session", "Chart Data", "General Inputs")):
         if ws.title in skip or ws.max_row < 1:
             continue
         big = ws.max_row > _MAX_FORMAT_ROWS
+        # A long table (Data Input: ~1M cells on a 100k-loan tape) styles its
+        # first data row the normal way, then copies that row's style to every
+        # row below - building a style per cell took ~80% of the export time.
+        fast = not big and ws.max_row > _FAST_STYLE_ROWS
+        row_style: dict[int, Any] = {}
         headers: dict[int, str] = {}
         widths: dict[int, int] = {}
         checks_sheet = ws.title == "Data Checks"
         for row in ws.iter_rows(min_row=1, max_row=ws.max_row):
             r = row[0].row
+            if fast and r > 2:
+                for c in row:
+                    if c.value is None:
+                        continue
+                    if r <= 120:
+                        v = c.value
+                        n = 12 if (isinstance(v, str) and v.startswith("=")) else len(str(v)) + 2
+                        widths[c.column] = max(widths.get(c.column, 8), min(n, 60))
+                    style = row_style.get(c.column)
+                    if style is not None:
+                        c._style = copy(style)
+                continue
             filled = [c for c in row if c.value is not None]
             if not filled:
                 continue
@@ -312,6 +332,8 @@ def _style_workbook(wb, skip=("_App Session", "Chart Data", "General Inputs")):
                     c.alignment = Alignment(wrap_text=True, vertical="center")
                 elif isinstance(v, str) and len(v) > 60 and not v.startswith("="):
                     c.alignment = Alignment(wrap_text=True, vertical="center")
+            if fast and r == 2:
+                row_style = {c.column: c._style for c in row if c.value is not None}
         for col, w in widths.items():
             ws.column_dimensions[get_column_letter(col)].width = w
         ws.freeze_panes = "A2"
@@ -459,6 +481,10 @@ def _chart_data_sheet(wb):
 
 
 def _label(cohort):
+    # Loans with a blank disbursement date form a NaT cohort; NaT has a
+    # strftime that raises, which crashed the whole export.
+    if pd.isna(cohort):
+        return "No date"
     return cohort.strftime("%b %y") if hasattr(cohort, "strftime") else str(cohort)[:7]
 
 
@@ -1177,6 +1203,8 @@ def _build_lending_export_workbook(
             and "Summary" in writer.book.sheetnames
         ):
             sum_ws = writer.book["Summary"]
+            # Undated loans have no cohort month to plot (the app's chart skips them too).
+            summary_cohorts = summary_cohorts[summary_cohorts["Cohort"].notna()]
             cd = _chart_data_sheet(writer.book)
             sm_ = summary_metrics or {}
             avg_loss, p95 = (
