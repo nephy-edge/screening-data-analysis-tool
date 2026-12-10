@@ -42,7 +42,8 @@ load_dotenv()
 # sys.path by default when the app is launched from the repo root - add it
 # before importing that package. The deferred import is deliberate, so the
 # block below is annotated to skip ruff's top-of-file import rule (E402).
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "scripts"))
+for _d in ("shared", "lending", "revolving"):
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), _d))
 
 from template_analysis.cohorts import build_cohorts as lending_build_cohorts  # noqa: E402
 from template_analysis.cohorts_for_x_or_more_loans import (  # noqa: E402
@@ -129,7 +130,7 @@ from login_gates import _auth_mode, _render_login_gate  # noqa: E402
 # The rental_and_subscription package lives in its own folder at the repo root
 # (moved out of scripts/ when the model was archived) - add it to sys.path the
 # same way scripts/ is added above.
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "rental_and_subscription"))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "rental"))
 
 from rental_analysis.asset_view import (  # noqa: E402
     build_asset_view,

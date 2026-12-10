@@ -4,8 +4,12 @@ Streamlit re-implementation of the Lendable **SC Analysis for LTV and UE** workb
 (Lending / loan-tape variant), verified against the workbook calculation engine.
 
 The Rental & Subscription (asset-lease) model was removed from this app; its code
-lives unlinked in the `rental_and_subscription/` folder (see git history for the
+lives unlinked in the `rental/` folder (see git history for the
 previously unified two-model version of the app).
+
+Code layout: `lending/`, `revolving/` and `rental/` hold each model's engine,
+`shared/` the code all models use (exports, warehouse, AI, storage, login),
+`web_api/` the backend, `web/` the React app and `tests/` the test suite.
 
 ## Run locally
 
