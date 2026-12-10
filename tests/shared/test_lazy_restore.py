@@ -4,7 +4,10 @@ data; the data is fetched only when something first reads the ingest."""
 import pytest
 from fastapi.testclient import TestClient
 
+import web_api.core as api_core
 import web_api.main as m
+from web_api.routes import ai as api_ai
+from web_api.routes import profiles as api_profiles
 
 
 class _FakeBody:
@@ -35,8 +38,8 @@ class _CountingS3:
 @pytest.fixture
 def s3(monkeypatch):
     fake = _CountingS3()
-    monkeypatch.setattr(m.s3_store, "_client", lambda: fake)
-    monkeypatch.setattr(m.s3_store, "_bucket", lambda: "bucket")
+    monkeypatch.setattr(api_profiles.s3_store, "_client", lambda: fake)
+    monkeypatch.setattr(api_profiles.s3_store, "_bucket", lambda: "bucket")
     return fake
 
 
@@ -46,8 +49,8 @@ def client():
     assert c.post("/api/auth/dummy", json={"email": "alice@lendable.io"}).status_code == 200
     yield c
     # Unloaded restores count towards the ingest cap other tests measure.
-    for ingest_id in list(m._PENDING_INGESTS):
-        m._drop_ingest(ingest_id)
+    for ingest_id in list(api_core._PENDING_INGESTS):
+        api_core._drop_ingest(ingest_id)
 
 
 def _data_gets(s3):
@@ -81,9 +84,9 @@ def test_reopening_a_saved_run_does_not_download_the_data(client, s3):
     assert restored["ingestId"] != up["ingestId"]
 
     # The first read downloads it once; later reads use the parsed frame.
-    df = m._get_ingest(restored["ingestId"])
+    df = api_core._get_ingest(restored["ingestId"])
     assert df is not None and len(df) == 2
-    m._get_ingest(restored["ingestId"])
+    api_core._get_ingest(restored["ingestId"])
     assert len(_data_gets(s3)) == 1
 
 
@@ -105,9 +108,9 @@ def test_saving_a_restored_run_again_keeps_its_data(client, s3):
 def test_runs_saved_before_ingest_info_still_load_their_data(client, s3, monkeypatch):
     _save(client, b"a,b\n1,2\n3,4\n")
     meta_key = next(k for k in s3.objects if k.endswith("sess1.json"))
-    meta = m.s3_store._get_json(meta_key)
+    meta = api_profiles.s3_store._get_json(meta_key)
     meta.pop("ingest_info")
-    m.s3_store._put_json(meta_key, meta)
+    api_profiles.s3_store._put_json(meta_key, meta)
 
     restored = client.get("/api/profiles/sess1").json()
 
@@ -123,8 +126,8 @@ def test_a_missing_data_object_fails_on_first_read_not_on_open(client, s3):
     restored = client.get("/api/profiles/sess1")
     assert restored.status_code == 200
 
-    with pytest.raises(m.HTTPException) as exc:
-        m._get_ingest(restored.json()["ingestId"])
+    with pytest.raises(api_ai.HTTPException) as exc:
+        api_core._get_ingest(restored.json()["ingestId"])
     assert exc.value.status_code == 502
 
 
@@ -139,8 +142,8 @@ def test_ask_ai_works_on_a_reopened_saved_run(client, s3, monkeypatch):
     )
     _save(client, tape)
     restored = client.get("/api/profiles/sess1").json()
-    monkeypatch.setattr(m, "_extract_whatif", lambda q, h, f: {})
-    monkeypatch.setattr(m, "_ask_data_chatbot", lambda q, ctx, h: f"saw {len(ctx)} chars")
+    monkeypatch.setattr(api_ai, "_extract_whatif", lambda q, h, f: {})
+    monkeypatch.setattr(api_ai, "_ask_data_chatbot", lambda q, ctx, h: f"saw {len(ctx)} chars")
 
     cols = [
         "contract_id",

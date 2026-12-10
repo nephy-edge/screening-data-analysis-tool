@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, "shared")
 import web_api.main as m  # noqa: E402
+from web_api.routes import ai as api_ai  # noqa: E402
 
 
 def _rows():
@@ -44,7 +45,7 @@ def context(monkeypatch):
         seen["context"] = context
         return "ok"
 
-    monkeypatch.setattr(m, "_ask_data_chatbot", fake_chat)
+    monkeypatch.setattr(api_ai, "_ask_data_chatbot", fake_chat)
     client = TestClient(m.app, base_url="https://testserver")
     assert client.post("/api/auth/dummy", json={"email": "a@lendable.io"}).status_code == 200
 

@@ -16,7 +16,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, "shared")
+import web_api.core as api_core  # noqa: E402
 import web_api.main as m  # noqa: E402
+from web_api.routes import lending as api_lending  # noqa: E402
 
 COUNTRIES = ["Kenya", "Egypt", "Nigeria"]
 PRODUCTS = ["Term", "Invoice"]
@@ -181,13 +183,13 @@ def test_blended_export_is_the_weighted_average_of_separate_country_runs(client,
         for r in rows
     ]
     assert all(s["ok"] for s in separate)
-    blended = m._ltv_calc_blended(m.LtvCalcBody(), rows, use_all)
+    blended = api_lending._ltv_calc_blended(api_core.LtvCalcBody(), rows, use_all)
     for key, val in blended["result"].items():
         if isinstance(val, (int, float)) and not isinstance(val, bool):
             expect = sum(s["result"][key] * r["weight"] for s, r in zip(separate, rows))
             assert val == pytest.approx(expect, rel=1e-9, abs=1e-12), key
     for s, bc in zip(separate, blended["byCountry"]):
-        _close(m._json_safe(bc["result"]), s["result"], bc["country"])
+        _close(api_core._json_safe(bc["result"]), s["result"], bc["country"])
 
     if not use_all:  # the Excel export always uses completed loans only
         xlsx = client.post(

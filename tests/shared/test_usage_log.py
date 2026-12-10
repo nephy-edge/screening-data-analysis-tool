@@ -6,6 +6,7 @@ import sys
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, "shared")
+import web_api.core as api_core  # noqa: E402
 import web_api.main as m  # noqa: E402
 
 usage_log = m.usage_log
@@ -28,9 +29,9 @@ def test_crash_is_logged_with_error_and_shown_to_user(monkeypatch):
     def boom(*a, **k):
         raise ValueError("Excel does not support timezones")
 
-    monkeypatch.setattr(m, "_lending_pipeline", boom)
+    monkeypatch.setattr(api_core, "_lending_pipeline", boom)
     # Signed in without the dummy route (it is off when Cognito is configured).
-    monkeypatch.setattr(m, "_read_react_session", lambda request: {"email": "a@lendable.io"})
+    monkeypatch.setattr(api_core, "_read_react_session", lambda request: {"email": "a@lendable.io"})
     monkeypatch.setattr(usage_log.cognito, "is_configured", lambda: True)
     client = TestClient(m.app, base_url="https://testserver", raise_server_exceptions=False)
     r = client.post("/api/export/lending", json={"rows": [], "generalInputs": {}})

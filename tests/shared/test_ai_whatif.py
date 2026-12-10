@@ -9,7 +9,9 @@ import pytest
 sys.path.insert(0, "shared")
 import ai_client  # noqa: E402
 
+import web_api.core as api_core  # noqa: E402
 import web_api.main as m  # noqa: E402
+from web_api.routes import ai as api_ai  # noqa: E402
 
 
 def _rental_body(question):
@@ -26,15 +28,15 @@ def _rental_body(question):
             "cost_of_asset": [3000.0, 3000.0],
         }
     )
-    return m.RentalChatBody(
+    return api_ai.RentalChatBody(
         rows=tape.to_dict("records"),
-        generalInputs=m.RentalGeneralInputsBody(extractionDate="2025-01-01"),
+        generalInputs=api_core.RentalGeneralInputsBody(extractionDate="2025-01-01"),
         question=question,
     )
 
 
 def test_whatif_fields_are_the_numeric_inputs_with_current_values():
-    fields = m._whatif_fields(_rental_body("q"), "rental")
+    fields = api_ai._whatif_fields(_rental_body("q"), "rental")
     assert fields["generalInputs.fundingCostPct"] == 0.13
     assert fields["generalInputs.fxDevalPct"] is None
     assert "generalInputs.extractionDate" not in fields
@@ -42,22 +44,24 @@ def test_whatif_fields_are_the_numeric_inputs_with_current_values():
 
 
 def test_lending_offers_ue_model_costs_even_when_untouched():
-    body = m.LendingChatBody(question="q")
-    fields = m._whatif_fields(body, "lending")
+    body = api_ai.LendingChatBody(question="q")
+    fields = api_ai._whatif_fields(body, "lending")
     assert fields["ueModelInputs.financingCostPct"] == pytest.approx(0.13)
     assert "ltvCalculator.hedgeRate" in fields
 
 
 def test_apply_whatif_overrides_a_copy_and_rejects_out_of_range():
-    body = m.RevolvingChatBody(question="q")
-    new, applied, rejected = m._apply_whatif(
+    body = api_ai.RevolvingChatBody(question="q")
+    new, applied, rejected = api_ai._apply_whatif(
         body, "revolving", {"generalInputs.costOfFundsPct": 0.1, "generalInputs.lgd": "x"}
     )
     assert new.generalInputs.costOfFundsPct == 0.1
     assert body.generalInputs.costOfFundsPct != 0.1 or body is not new
     assert applied == {"generalInputs.costOfFundsPct": 0.1}
     assert rejected == ["generalInputs.lgd"]
-    _, applied, rejected = m._apply_whatif(body, "revolving", {"generalInputs.advanceHaircut": 5})
+    _, applied, rejected = api_ai._apply_whatif(
+        body, "revolving", {"generalInputs.advanceHaircut": 5}
+    )
     assert applied == {} and rejected == ["generalInputs.advanceHaircut"]
 
 
@@ -79,14 +83,16 @@ def test_extract_whatif_keeps_only_known_numeric_fields(monkeypatch):
 def test_rental_chat_recomputes_the_whatif_in_code(monkeypatch):
     seen = {}
     monkeypatch.setattr(
-        m, "_extract_whatif", lambda q, h, f: {"generalInputs.fundingCostPct": 0.05}
+        api_ai, "_extract_whatif", lambda q, h, f: {"generalInputs.fundingCostPct": 0.05}
     )
     monkeypatch.setattr(
-        m, "_ask_data_chatbot", lambda q, ctx, h: seen.setdefault("ctx", ctx) and "ok"
+        api_ai, "_ask_data_chatbot", lambda q, ctx, h: seen.setdefault("ctx", ctx) and "ok"
     )
     body = _rental_body("What if funding cost were 5%?")
-    base = m._compute_rental(*m._resolve_rental_df(body)[:1], body.generalInputs)["ue"].net_margin()
-    res = m.ai_chat_rental(body)
+    base = api_core._compute_rental(*api_core._resolve_rental_df(body)[:1], body.generalInputs)[
+        "ue"
+    ].net_margin()
+    res = api_ai.ai_chat_rental(body)
     assert res["whatif"] == {
         "changes": [{"input": "General Inputs: Funding Cost %", "from": "13%", "to": "5%"}],
         "rejected": [],
@@ -94,8 +100,8 @@ def test_rental_chat_recomputes_the_whatif_in_code(monkeypatch):
     ctx = seen["ctx"]
     assert "## What-if scenario" in ctx
     assert "generalInputs.fundingCostPct: 0.13 -> 0.05" in ctx
-    alt = m._compute_rental(
-        *m._resolve_rental_df(body)[:1],
+    alt = api_core._compute_rental(
+        *api_core._resolve_rental_df(body)[:1],
         body.generalInputs.model_copy(update={"fundingCostPct": 0.05}),
     )["ue"].net_margin()
     assert alt > base
@@ -103,9 +109,9 @@ def test_rental_chat_recomputes_the_whatif_in_code(monkeypatch):
 
 
 def test_plain_question_has_no_whatif_banner(monkeypatch):
-    monkeypatch.setattr(m, "_extract_whatif", lambda q, h, f: {})
-    monkeypatch.setattr(m, "_ask_data_chatbot", lambda q, ctx, h: "ok")
-    assert m.ai_chat_rental(_rental_body("What is the PvD?"))["whatif"] is None
+    monkeypatch.setattr(api_ai, "_extract_whatif", lambda q, h, f: {})
+    monkeypatch.setattr(api_ai, "_ask_data_chatbot", lambda q, ctx, h: "ok")
+    assert api_ai.ai_chat_rental(_rental_body("What is the PvD?"))["whatif"] is None
 
 
 def test_ai_status_reports_without_revealing_the_key(monkeypatch):
@@ -126,7 +132,7 @@ def test_ai_status_reports_without_revealing_the_key(monkeypatch):
 def test_ai_status_endpoint_needs_sign_in(monkeypatch):
     from fastapi.testclient import TestClient
 
-    monkeypatch.setattr(m, "_ai_status", lambda: {"ok": True})
+    monkeypatch.setattr(api_ai, "_ai_status", lambda: {"ok": True})
     client = TestClient(m.app, base_url="https://testserver")
     assert client.get("/api/ai/status").status_code == 401
     client.post("/api/auth/dummy", json={"email": "a@lendable.io"})

@@ -18,6 +18,8 @@ from revolving_analysis.monthly_input import REQUIRED_COLUMNS
 
 sys.path.insert(0, "shared")
 import web_api.main as m  # noqa: E402
+from web_api.routes import ai as api_ai  # noqa: E402
+from web_api.routes import profiles as api_profiles  # noqa: E402
 
 REFERENCE = os.environ.get(
     "RCL_REFERENCE_WORKBOOK",
@@ -362,8 +364,8 @@ def test_export_writes_outputs_with_live_formulas():
 
 def test_saved_revolving_mapping_restores_as_revolving():
     mapping = {"report_month": "m", "principal_outstanding-active": "a"}
-    assert m._infer_model_key(mapping) == "revolving"
-    assert m._infer_model_key({"Loan ID": "id"}) == "lending"
+    assert api_profiles._infer_model_key(mapping) == "revolving"
+    assert api_profiles._infer_model_key({"Loan ID": "id"}) == "lending"
 
 
 # --- Base-template additions: roll-forward, standard metrics, UE, early
@@ -713,8 +715,8 @@ def test_analyse_endpoint_returns_performance_and_chat_uses_it(monkeypatch):
         seen["context"] = context
         return "ok"
 
-    monkeypatch.setattr(m, "_ask_data_chatbot", fake)
-    monkeypatch.setattr(m, "_extract_whatif", lambda q, h, f: {})
+    monkeypatch.setattr(api_ai, "_ask_data_chatbot", fake)
+    monkeypatch.setattr(api_ai, "_extract_whatif", lambda q, h, f: {})
     res = client.post("/api/ai/chat/revolving", json={"rows": _rows(), "question": "term?"})
     assert res.status_code == 200, res.text
     assert res.json() == {"answer": "ok", "whatif": None}

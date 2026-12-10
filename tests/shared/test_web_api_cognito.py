@@ -18,7 +18,10 @@ from fastapi.responses import RedirectResponse
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, "shared")
+import web_api.core as api_core  # noqa: E402
 import web_api.main as m  # noqa: E402
+from web_api.routes import auth as api_auth  # noqa: E402
+from web_api.routes import profiles as api_profiles  # noqa: E402
 
 BASE = "https://le-test.ecs.us-west-2.on.aws"
 COGNITO_ENV = {
@@ -52,7 +55,7 @@ def fake(monkeypatch):
     for k, v in COGNITO_ENV.items():
         monkeypatch.setenv(k, v)
     f = FakeCognito()
-    monkeypatch.setattr(m.cognito, "client", lambda: f)
+    monkeypatch.setattr(api_auth.cognito, "client", lambda: f)
     return f
 
 
@@ -69,7 +72,7 @@ def _sign_in(client, next_path="/"):
 def test_temporary_sign_in_is_refused_under_cognito(client, fake):
     r = client.post("/api/auth/dummy", json={"email": "anyone@lendable.io"})
     assert r.status_code == 404
-    assert m._REACT_SESSION_COOKIE not in client.cookies
+    assert api_core._REACT_SESSION_COOKIE not in client.cookies
     assert client.get("/api/profiles").status_code == 401
 
 
@@ -87,9 +90,9 @@ def test_login_hands_cognito_the_registered_callback(client, fake):
 def test_callback_issues_the_session_the_data_routes_trust(client, fake, monkeypatch):
     seen = []
     monkeypatch.setattr(
-        m.s3_store, "list_profiles", lambda ident, strict=False: seen.append(ident) or []
+        api_profiles.s3_store, "list_profiles", lambda ident, strict=False: seen.append(ident) or []
     )
-    m._PROFILES_CACHE.clear()
+    api_profiles._PROFILES_CACHE.clear()
 
     r = _sign_in(client, "/?share=tok123")
     assert r.status_code == 303
@@ -135,10 +138,10 @@ def test_auth_config_reports_cognito(client, fake):
 def test_half_configured_cognito_is_an_error(monkeypatch):
     for k, v in COGNITO_ENV.items():
         monkeypatch.setenv(k, v)
-    assert m.cognito.configuration_error() == ""
+    assert api_auth.cognito.configuration_error() == ""
     monkeypatch.delenv("APP_BASE_URL")
     monkeypatch.delenv("COGNITO_CLIENT_SECRET")
-    err = m.cognito.configuration_error()
+    err = api_auth.cognito.configuration_error()
     assert "APP_BASE_URL" in err and "COGNITO_CLIENT_SECRET" in err
 
 
@@ -148,24 +151,24 @@ def google(monkeypatch):
     import google_oauth
 
     state = {"email": "analyst@lendable.io"}
-    monkeypatch.setattr(m, "_get_google_client_id", lambda: "gid")
-    monkeypatch.setattr(m, "_get_google_client_secret", lambda: "gsecret")
+    monkeypatch.setattr(api_auth, "_get_google_client_id", lambda: "gid")
+    monkeypatch.setattr(api_auth, "_get_google_client_secret", lambda: "gsecret")
     monkeypatch.setattr(google_oauth, "_get_google_client_id", lambda: "gid")
     monkeypatch.setattr(
-        m, "_exchange_google_code", lambda code, redirect_uri: {"access_token": "at"}
+        api_auth, "_exchange_google_code", lambda code, redirect_uri: {"access_token": "at"}
     )
-    monkeypatch.setattr(m, "_fetch_google_userinfo", lambda at: {"email": state["email"]})
-    monkeypatch.setattr(m, "_save_google_tokens", lambda: None)
+    monkeypatch.setattr(api_auth, "_fetch_google_userinfo", lambda at: {"email": state["email"]})
+    monkeypatch.setattr(api_auth, "_save_google_tokens", lambda: None)
     # These tests cover the per-user OAuth Drive connection; a service-account
     # key in the local .env would otherwise report Drive as connected.
-    monkeypatch.setattr(m, "_service_account_info", lambda: None)
-    m._PENDING_GOOGLE_OAUTH_STATES.clear()
+    monkeypatch.setattr(api_auth, "_service_account_info", lambda: None)
+    api_auth._PENDING_GOOGLE_OAUTH_STATES.clear()
     return state
 
 
 def _connect_drive(client):
     assert client.get("/api/auth/google/login-url").status_code == 200
-    state = next(iter(m._PENDING_GOOGLE_OAUTH_STATES))
+    state = next(iter(api_auth._PENDING_GOOGLE_OAUTH_STATES))
     return client.post("/api/auth/google/callback", json={"code": "c", "state": state})
 
 
@@ -177,12 +180,12 @@ def test_drive_connect_needs_a_cognito_session(client, fake, google):
 
 def test_drive_connect_attaches_to_the_existing_session(client, fake, google):
     _sign_in(client)
-    cookie = client.cookies[m._REACT_SESSION_COOKIE]
+    cookie = client.cookies[api_core._REACT_SESSION_COOKIE]
     r = _connect_drive(client)
     assert r.status_code == 200
     assert r.json() == {"email": "analyst@lendable.io", "name": "An Analyst", "gdrive": True}
     # Same identity cookie, now with Drive connected - not a new Google login.
-    assert client.cookies[m._REACT_SESSION_COOKIE] == cookie
+    assert client.cookies[api_core._REACT_SESSION_COOKIE] == cookie
     assert client.get("/api/auth/me").json()["gdrive"] is True
 
 

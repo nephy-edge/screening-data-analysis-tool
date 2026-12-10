@@ -8,12 +8,13 @@ sys.path.insert(0, "shared")
 import s3_store  # noqa: E402
 
 import web_api.main as m  # noqa: E402
+from web_api.routes import profiles as api_profiles  # noqa: E402
 
 
 def _client():
     c = TestClient(m.app, base_url="https://testserver")
     c.post("/api/auth/dummy", json={"email": "claire@lendable.io"})
-    m._PROFILES_CACHE.clear()
+    api_profiles._PROFILES_CACHE.clear()
     return c
 
 

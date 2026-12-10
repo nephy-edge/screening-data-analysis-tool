@@ -22,7 +22,6 @@ select = ["E", "F", "W", "I", "UP"]
 # These insert onto sys.path and only
 # then import the sibling packages, so the imports genuinely cannot sit at the
 # top (E402) and isort must not reorder them above the path setup (I001).
-"web_api/main.py" = ["E402", "I001"]
 "shared/s3_store.py" = ["E402"]
 "shared/profile_store.py" = ["E402"]
 "tests/shared/test_web_api_auth.py" = ["E402"]

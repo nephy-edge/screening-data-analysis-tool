@@ -1,6 +1,6 @@
 """Read a few literal values out of the app's source without importing it:
 FIELD_DESCRIPTIONS (shared/ai_client.py) and the Lending field list the AI
-mapping offers (LENDING_DQ_CONFIG in web_api/main.py). Parsing the literals
+mapping offers (LENDING_DQ_CONFIG in web_api/core.py). Parsing the literals
 keeps the tests on the real values instead of a hand-copied duplicate.
 """
 
@@ -8,7 +8,7 @@ import ast
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-LENDING_FIELDS_PY = REPO_ROOT / "web_api" / "main.py"
+LENDING_FIELDS_PY = REPO_ROOT / "web_api" / "core.py"
 AI_CLIENT_PY = REPO_ROOT / "shared" / "ai_client.py"
 
 

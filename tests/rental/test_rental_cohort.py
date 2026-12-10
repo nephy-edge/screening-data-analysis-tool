@@ -10,7 +10,9 @@ sys.path.insert(0, "shared")
 sys.path.insert(0, "rental")
 from rental_cohort.engine import run  # noqa: E402
 
-import web_api.main as m  # noqa: E402
+import web_api.core as api_core  # noqa: E402
+from web_api.routes import ai as api_ai  # noqa: E402
+from web_api.routes import rental as api_rental  # noqa: E402
 
 # Cohort A: 10 assets from 2024-01, observed MOB 0-2. Cohort B: 20 from 2024-02, MOB 0-1.
 ROWS = pd.DataFrame(
@@ -99,8 +101,8 @@ def test_missing_required_field_is_refused():
 
 
 def test_endpoint():
-    m.INGESTS["cohort-test"] = ROWS
-    body = m.RentalCohortAnalyseBody(
+    api_core.INGESTS["cohort-test"] = ROWS
+    body = api_rental.RentalCohortAnalyseBody(
         ingest={"ingestId": "cohort-test", "mapping": {c: c for c in ROWS.columns}},
         inputs={
             "assetCost": 500,
@@ -110,7 +112,7 @@ def test_endpoint():
             "collectionsIncludeDeposit": False,
         },
     )
-    out = m.analyse_rental_cohort(body)
+    out = api_rental.analyse_rental_cohort(body)
     assert out["summary"]["activeAssets"] == 28
     assert len(out["monthly"]) == 3 and len(out["curve"]) == 6
 
@@ -134,17 +136,21 @@ def test_triangles_to_long():
 
 
 def test_triangles_endpoint_registers_a_long_ingest():
-    m.INGESTS["tri-a"] = pd.DataFrame({"Cohort": ["2024-01"], "M0": [10], "M1": [9]})
-    m.INGESTS["tri-c"] = pd.DataFrame({"Cohort": ["2024-01"], "M0": [100], "M1": [90]})
-    out = m.rental_cohort_triangles(
-        m.RentalCohortTrianglesBody(files={"active_assets": "tri-a", "amount_collected": "tri-c"})
+    api_core.INGESTS["tri-a"] = pd.DataFrame({"Cohort": ["2024-01"], "M0": [10], "M1": [9]})
+    api_core.INGESTS["tri-c"] = pd.DataFrame({"Cohort": ["2024-01"], "M0": [100], "M1": [90]})
+    out = api_rental.rental_cohort_triangles(
+        api_rental.RentalCohortTrianglesBody(
+            files={"active_assets": "tri-a", "amount_collected": "tri-c"}
+        )
     )
     assert out["rowCount"] == 2
     assert {"cohort_month", "report_month", "active_assets", "amount_collected"} <= set(
         out["columns"]
     )
-    with pytest.raises(m.HTTPException):
-        m.rental_cohort_triangles(m.RentalCohortTrianglesBody(files={"active_assets": "tri-a"}))
+    with pytest.raises(api_ai.HTTPException):
+        api_rental.rental_cohort_triangles(
+            api_rental.RentalCohortTrianglesBody(files={"active_assets": "tri-a"})
+        )
 
 
 def test_costs_give_profit_per_asset():

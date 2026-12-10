@@ -11,7 +11,10 @@ import pytest
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, "shared")
+import web_api.core as api_core  # noqa: E402
 import web_api.main as m  # noqa: E402
+from web_api.routes import ai as api_ai  # noqa: E402
+from web_api.routes import rental as api_rental  # noqa: E402
 
 
 def _tape(statuses):
@@ -33,17 +36,17 @@ def _tape(statuses):
 
 
 def test_unmapped_statuses_are_refused_not_silently_zeroed():
-    with pytest.raises(m.HTTPException) as exc:
-        m._compute_rental(_tape(["open", "disabled"]), m.RentalGeneralInputsBody())
+    with pytest.raises(api_ai.HTTPException) as exc:
+        api_core._compute_rental(_tape(["open", "disabled"]), api_core.RentalGeneralInputsBody())
     assert exc.value.status_code == 422
     assert "disabled" in exc.value.detail and "open" in exc.value.detail
 
 
 def test_status_map_from_the_request_reaches_the_engine():
-    body = m.RentalGeneralInputsBody(
+    body = api_core.RentalGeneralInputsBody(
         extractionDate="2025-01-01", statusMap={"open": "Open", "1": "Open"}
     )
-    c = m._compute_rental(_tape(["open", 1]), body)
+    c = api_core._compute_rental(_tape(["open", 1]), body)
     assert c["ltv"].mrr() == 200.0  # both rows counted as Open
 
 
@@ -51,7 +54,7 @@ def test_mixed_date_formats_all_parse():
     rows = _tape(["Open", "Open"]).astype({"start_date": object})
     rows["start_date"] = ["11/28/2024", "2024-08-11 00:00:00"]
     rows = rows.drop(columns=["expected_end_date", "closed_date"])
-    df, _ = m._resolve_rental_df(m.RentalAnalyseBody(rows=rows.to_dict("records")))
+    df, _ = api_core._resolve_rental_df(api_core.RentalAnalyseBody(rows=rows.to_dict("records")))
     assert df["start_date"].tolist() == [pd.Timestamp("2024-11-28"), pd.Timestamp("2024-08-11")]
 
 
@@ -59,11 +62,11 @@ def test_blank_dates_serialize_as_null():
     """A NaT in a DQ-check detail row 500'd /api/analyse/rental (GoCab's blank
     last_payment_date) - .where(notna, None) can't put None in a datetime column."""
     df = pd.DataFrame({"d": pd.to_datetime(["2024-01-01", None])})
-    assert m._frame_to_records(df) == [{"d": "2024-01-01T00:00:00"}, {"d": None}]
+    assert api_core._frame_to_records(df) == [{"d": "2024-01-01T00:00:00"}, {"d": None}]
 
 
 def test_status_values_lists_every_status_with_a_case_blind_suggestion():
-    ingest_id = m._register_ingest(
+    ingest_id = api_core._register_ingest(
         b"", "t.csv", df=pd.DataFrame({"St": ["open", "closed", "open", None, "disabled"]})
     )["ingestId"]
     client = TestClient(m.app, base_url="https://testserver")
@@ -91,8 +94,10 @@ def test_status_values_requires_a_session():
 def test_summary_data_up_to_is_the_last_contract_start_not_the_extraction_date():
     tape = _tape(["Open", "Open"])
     tape["start_date"] = pd.to_datetime(["2024-01-01", "2024-03-15"])
-    c = m._compute_rental(tape, m.RentalGeneralInputsBody(extractionDate="2025-01-01"))
-    s = m.rental_summary_metrics(
+    c = api_core._compute_rental(
+        tape, api_core.RentalGeneralInputsBody(extractionDate="2025-01-01")
+    )
+    s = api_rental.rental_summary_metrics(
         c["processed"], c["av"], c["gi"], c["ue"].as_dict(), c["ltv"].as_dict(), c["ts"]
     )
     assert s["dataUpTo"] == "2024-03-15"
@@ -105,7 +110,9 @@ def test_ue_by_cohort_matches_the_portfolio_formulas_per_cohort():
     tape = _tape(["Open"] * 3)
     tape["start_date"] = pd.to_datetime(["2024-01-05", "2024-01-20", "2024-02-10"])
     tape["cost_of_asset"] = [1000.0, 3000.0, 2000.0]
-    c = m._compute_rental(tape, m.RentalGeneralInputsBody(extractionDate="2025-01-01"))
+    c = api_core._compute_rental(
+        tape, api_core.RentalGeneralInputsBody(extractionDate="2025-01-01")
+    )
     df = c["processed"]
     rows = ue_by_cohort(df, c["gi_calc"]).set_index("cohort")
     jan = df[df["contract_cohort"] == pd.Timestamp("2024-01-01")]
@@ -116,26 +123,26 @@ def test_ue_by_cohort_matches_the_portfolio_formulas_per_cohort():
 
 
 def test_rental_ltv_inputs_from_the_request_reach_the_engine():
-    body = m.RentalGeneralInputsBody(
+    body = api_core.RentalGeneralInputsBody(
         extractionDate="2025-01-01",
         statusMap={"Open": "Open"},
         minDefaultsPerCohort=3,
         lossOverride=0.12,
     )
-    c = m._compute_rental(_tape(["Open", "Open"]), body)
+    c = api_core._compute_rental(_tape(["Open", "Open"]), body)
     assert c["ltv"].gi["min_defaults_per_cohort"] == 3
     assert c["ltv"].loss_used() == 0.12
 
 
 def test_rental_ltv_asset_type_fx_and_proposed_ltv_reach_the_engine():
-    body = m.RentalGeneralInputsBody(
+    body = api_core.RentalGeneralInputsBody(
         extractionDate="2025-01-01",
         statusMap={"Open": "Open"},
         assetType="Car - Non-productive Asset",
         fxCountry="Kenya",
         proposedLtv=0.5,
     )
-    c = m._compute_rental(_tape(["Open", "Open"]), body)
+    c = api_core._compute_rental(_tape(["Open", "Open"]), body)
     ltv = c["ltv"].as_dict()
     assert ltv["sector_min_loss"] == 0.25
     assert ltv["fx_deval_used"] > 0
@@ -264,7 +271,7 @@ def test_excel_swapped_dates_reach_data_checks():
 
     raw = _tape(["Open", "Open", "Open"]).astype({"start_date": object})
     raw["start_date"] = ["25-06-2025", datetime(2026, 11, 4), "30-10-2025"]
-    ingest_id = m._register_ingest(b"", "t.xlsx", df=raw)["ingestId"]
+    ingest_id = api_core._register_ingest(b"", "t.xlsx", df=raw)["ingestId"]
     client = TestClient(m.app, base_url="https://testserver")
     assert client.post("/api/auth/dummy", json={"email": "a@lendable.io"}).status_code == 200
     r = client.post(

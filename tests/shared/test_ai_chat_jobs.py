@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, "shared")
 import web_api.main as m  # noqa: E402
+from web_api.routes import ai as api_ai  # noqa: E402
 
 
 def _client(email="a@lendable.io"):
@@ -53,8 +54,8 @@ def _body():
 
 
 def test_chat_job_returns_the_same_answer_as_the_direct_call(monkeypatch):
-    monkeypatch.setattr(m, "_extract_whatif", lambda q, h, f: {})
-    monkeypatch.setattr(m, "_ask_data_chatbot", lambda q, ctx, h: "the answer")
+    monkeypatch.setattr(api_ai, "_extract_whatif", lambda q, h, f: {})
+    monkeypatch.setattr(api_ai, "_ask_data_chatbot", lambda q, ctx, h: "the answer")
     client = _client()
     res = client.post("/api/ai/chat/rental/start", json=_body())
     assert res.status_code == 200, res.text
@@ -66,8 +67,8 @@ def test_chat_job_error_keeps_its_status_code_and_text(monkeypatch):
     def boom(q, ctx, h):
         raise RuntimeError("No DEEPINFRA_API_KEY found.")
 
-    monkeypatch.setattr(m, "_extract_whatif", lambda q, h, f: {})
-    monkeypatch.setattr(m, "_ask_data_chatbot", boom)
+    monkeypatch.setattr(api_ai, "_extract_whatif", lambda q, h, f: {})
+    monkeypatch.setattr(api_ai, "_ask_data_chatbot", boom)
     client = _client()
     job_id = client.post("/api/ai/chat/rental/start", json=_body()).json()["jobId"]
     assert _poll(client, job_id) == {
@@ -78,8 +79,8 @@ def test_chat_job_error_keeps_its_status_code_and_text(monkeypatch):
 
 
 def test_another_user_cannot_read_the_job(monkeypatch):
-    monkeypatch.setattr(m, "_extract_whatif", lambda q, h, f: {})
-    monkeypatch.setattr(m, "_ask_data_chatbot", lambda q, ctx, h: "secret answer")
+    monkeypatch.setattr(api_ai, "_extract_whatif", lambda q, h, f: {})
+    monkeypatch.setattr(api_ai, "_ask_data_chatbot", lambda q, ctx, h: "secret answer")
     job_id = _client().post("/api/ai/chat/rental/start", json=_body()).json()["jobId"]
     other = _client("b@lendable.io")
     assert other.get(f"/api/ai/chat/status/{job_id}").status_code == 404
