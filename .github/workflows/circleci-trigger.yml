@@ -1,0 +1,48 @@
+name: Trigger CircleCI
+
+# CircleCI bills every person whose push starts a pipeline as an active user.
+# Pipelines started through the API are attributed to the owner of the API
+# token instead, so this workflow takes over from CircleCI's own GitHub push
+# webhook: each branch push is forwarded as an API trigger made with the
+# CircleCI machine user's token (org secret CIRCLECI_TOKEN), and only that one
+# user is billed.
+#
+# The repository's CircleCI webhook (Settings > Webhooks, circleci.com/hooks/github)
+# must be removed. While it exists, every push builds twice and the pusher is
+# still billed.
+#
+# The same file is copied into every lendableio repository built on CircleCI.
+
+on:
+  push:
+    branches: ['**']
+
+permissions: {}
+
+jobs:
+  trigger:
+    # Branch deletions are push events too; there is nothing to build.
+    # Dependabot runs cannot read Actions secrets, so its branches are not built.
+    if: ${{ !github.event.deleted && github.actor != 'dependabot[bot]' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Trigger CircleCI pipeline
+        env:
+          CIRCLECI_TOKEN: ${{ secrets.CIRCLECI_TOKEN }}
+          PROJECT_SLUG: gh/${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ -z "$CIRCLECI_TOKEN" ]; then
+            echo "::error::Secret CIRCLECI_TOKEN is not set (the CircleCI machine user's personal API token)"; exit 1
+          fi
+          # CircleCI builds the head of the branch at the time it receives this
+          # call; the OAuth API cannot pin a commit.
+          body=$(jq -n --arg branch "$BRANCH" '{branch: $branch}')
+          resp=$(curl --fail-with-body -sS -X POST "https://circleci.com/api/v2/project/$PROJECT_SLUG/pipeline" \
+            -H "Circle-Token: $CIRCLECI_TOKEN" -H "Content-Type: application/json" -d "$body")
+          number=$(jq -r '.number' <<<"$resp")
+          url="https://app.circleci.com/pipelines/github/$GITHUB_REPOSITORY/$number"
+          echo "Started CircleCI pipeline $number on $BRANCH: $url"
+          echo "CircleCI pipeline [#$number]($url) started on \`$BRANCH\`" >> "$GITHUB_STEP_SUMMARY"

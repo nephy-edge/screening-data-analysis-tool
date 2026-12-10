@@ -1340,9 +1340,22 @@ def _ingest_raw_bytes(ingest_id: str) -> tuple[bytes, str]:
     or warehouse-fetch result doesn't (see _register_ingest), so this
     computes and caches its CSV serialization here, the first time it's
     actually needed, rather than eagerly for every such ingest regardless of
-    whether anyone ever saves or shares it."""
-    if ingest_id in _PENDING_INGESTS:
-        _get_ingest(ingest_id)
+    whether anyone ever saves or shares it.
+
+    A restored run that hasn't been read yet hands back its saved bytes
+    as-is: parsing the whole file into a DataFrame just to return the bytes
+    it came from spiked memory enough to kill the task when sharing a large
+    saved deal."""
+    pending = _PENDING_INGESTS.get(ingest_id)
+    if pending is not None:
+        load_bytes, info, _ = pending
+        _touch_ingest(ingest_id)
+        try:
+            return load_bytes(), info["name"]
+        except Exception as exc:
+            raise HTTPException(
+                status_code=502, detail=f"Could not download this saved run's data: {exc}"
+            ) from exc
     raw = INGEST_RAW.get(ingest_id)
     if raw is None:
         raise HTTPException(status_code=404, detail="ingestId not found (upload may have expired).")

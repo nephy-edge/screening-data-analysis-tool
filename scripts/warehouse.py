@@ -152,6 +152,20 @@ def _statement_api_url() -> str:
     return f"https://{_env('SNOWFLAKE_ACCOUNT')}.snowflakecomputing.com/api/v2/statements"
 
 
+def _proxies() -> dict[str, str]:
+    """Route Snowflake calls through the egress proxy when one is configured.
+
+    On ECS Express, task IPs change on every deploy, so Snowflake's network
+    policy admits only the proxy's static IP (terraform: ecs-express/
+    snowflake_proxy.tf). SNOWFLAKE_PROXY_URL is Snowflake-only on purpose:
+    unlike HTTPS_PROXY it never reaches boto3 or any other HTTP client, and
+    the proxy refuses every host but *.snowflakecomputing.com. Unset (local
+    dev) means a direct connection, as before.
+    """
+    url = _env("SNOWFLAKE_PROXY_URL").strip()
+    return {"https": url} if url else {}
+
+
 def _fetch_partition(session: requests.Session, handle: str, partition: int) -> list[list[Any]]:
     """Fetch one result partition beyond the first (partition 0 arrives
     inline with the initial POST - see `_exec_once`)."""
@@ -220,6 +234,12 @@ def _exec_once(
             }
         )
         session.verify = _ca_bundle_path()
+        if proxies := _proxies():
+            session.proxies.update(proxies)
+            # requests lets HTTPS_PROXY / NO_PROXY from the environment override
+            # session.proxies, so stop it reading them once ours is set. verify
+            # is explicit above, so nothing else is lost from the environment.
+            session.trust_env = False
 
         resp = session.post(
             _statement_api_url(), json=body, timeout=(10, QUERY_TIMEOUT_SECONDS + 15)
