@@ -2,7 +2,6 @@ import math
 
 import pandas as pd
 import pytest
-
 from template_analysis.ue_analysis import UeAnalysis
 
 

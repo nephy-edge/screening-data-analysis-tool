@@ -2,7 +2,6 @@ import datetime
 
 import pandas as pd
 import pytest
-
 from template_analysis.date_detection import (
     detect_date,
     infer_dayfirst,

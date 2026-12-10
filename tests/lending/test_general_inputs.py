@@ -1,5 +1,4 @@
 import pandas as pd
-
 from template_analysis.general_inputs import GeneralInputs
 
 

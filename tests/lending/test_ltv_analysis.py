@@ -2,7 +2,6 @@ import math
 
 import pandas as pd
 import pytest
-
 from template_analysis.ltv_analysis import LtvAnalysis
 
 

@@ -1,7 +1,6 @@
 import numpy as np
 import pandas as pd
 import pytest
-
 from template_analysis.cohorts import build_cohorts
 from template_analysis.data_input import process_data_input
 

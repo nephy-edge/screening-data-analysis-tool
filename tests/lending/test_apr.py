@@ -1,7 +1,6 @@
 import numpy_financial as npf
 import pandas as pd
 import pytest
-
 from template_analysis.apr import compute_loan_rates, principal_weighted_average_rates
 
 

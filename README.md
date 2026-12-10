@@ -9,7 +9,9 @@ The Rental & Subscription model is hidden in the deployed app; its code lives in
 
 Code layout: `lending/`, `revolving/` and `rental/` hold each model's engine,
 `shared/` the code all models use (exports, warehouse, AI, storage, login),
-`web_api/` the backend, `web/` the React app and `tests/` the test suite.
+`web_api/` the backend, `web/` the React app and `tests/` the test suite
+(grouped the same way: `tests/lending/`, `tests/revolving/`, `tests/rental/`,
+`tests/shared/`).
 
 ## Run locally
 

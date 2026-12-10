@@ -1,5 +1,4 @@
 import pandas as pd
-
 from template_analysis.data_input import process_data_input
 
 EXTRACTION_DATE = pd.Timestamp("2024-06-01")
