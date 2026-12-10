@@ -98,11 +98,21 @@ def process_data_input(df, gi):
 
     df["term_days"] = (df["expected_end_date"] - df["start_date"]).dt.days
 
-    initial_value = df[df["first_asset_lease"]].groupby("asset_id")["cost_of_asset"].sum()
+    # UE Model template: principal = cost of asset net of the down-payment.
+    first = df[df["first_asset_lease"]]
+    downpayment = first["downpayment"].fillna(0) if "downpayment" in first else 0
+    net_cost = (first["cost_of_asset"] - downpayment).clip(lower=0)
+    initial_value = net_cost.groupby(first["asset_id"]).sum()
     df["initial_asset_value"] = df["asset_id"].map(initial_value).fillna(0)
 
-    asset_life_days = df[df["first_asset_lease"]].groupby("asset_id")["term_days"].sum()
-    df["asset_useful_life_d"] = df["asset_id"].map(asset_life_days)
+    # Guide / LTV slides: straight-line over the expected useful life, "determined by
+    # data analysis, the average subscription lengths, or market data". Template
+    # default = the first lease's term; "useful_life" = the General Inputs setting.
+    if gi.get("depreciation_basis", "first_lease") == "useful_life":
+        df["asset_useful_life_d"] = gi["useful_life_years"] * 365
+    else:
+        asset_life_days = df[df["first_asset_lease"]].groupby("asset_id")["term_days"].sum()
+        df["asset_useful_life_d"] = df["asset_id"].map(asset_life_days)
 
     end_of_life = df["closed_date"].fillna(extraction_date)
     df["days_past_initial_sale"] = (end_of_life - first_start).dt.days
@@ -134,17 +144,39 @@ def process_data_input(df, gi):
         df.groupby("asset_id")["reached_t"].transform("any").fillna(False)
     )
 
+    # Guide: defaulted = terminated and the asset not sold to the customer. Only
+    # Closed-mapped contracts that ended before their expected end date qualify -
+    # paid-off (sold) and returned-at-term contracts are not defaults, unlike the
+    # template's closed_date-only rule. Open contracts carrying a closed_date are
+    # a data-quality flag, not a default.
+    is_default = (
+        (df["status_mapping"] == gi["closed_label"])
+        & df["closed_date"].notna()
+        & ~(df["closed_date"] >= df["expected_end_date"])
+    )
     df["defaulted_gt_nmo"] = np.where(
-        df["closed_date"].notna(),
+        is_default,
         (df["closed_date"] + pd.to_timedelta(gi["months_since_default"] * 30, unit="D"))
         <= extraction_date,
         np.nan,
     )
+    df["dq_open_with_close"] = (df["status_mapping"] == gi["open_label"]) & df[
+        "closed_date"
+    ].notna()
 
     df["rank_by_asset"] = df.groupby("asset_id")["start_date"].rank(method="min")
     max_rank = df.groupby("asset_id")["rank_by_asset"].transform("max")
+    # Asset went on to another contract (idle-time metric below).
     df["redeployed"] = ~(
         (df["status_mapping"] == gi["closed_label"]) & (df["rank_by_asset"] == max_rank)
+    )
+    # Guide: recovered = repossessed or insurance/sale recovery. Re-leasing proves
+    # repossession; otherwise needs asset_recovery_date / recovery_date / amount.
+    df["recovered"] = (
+        df["redeployed"]
+        | df["asset_recovery_date"].notna()
+        | df["recovery_date"].notna()
+        | (df["recovery_amount"].fillna(0) > 0)
     )
 
     df["contract_cohort"] = df["start_date"].dt.to_period("M").dt.to_timestamp()
@@ -174,10 +206,13 @@ def process_data_input(df, gi):
     is_open = df["status_mapping"] == gi["open_label"]
     extraction_month = pd.Timestamp(extraction_date.year, extraction_date.month, 1)
     df["last_active_date"] = pd.NaT
-    df.loc[~is_open & df["closed_date"].isna(), "last_active_date"] = extraction_month
-    has_close = ~is_open & df["closed_date"].notna()
-    df.loc[has_close, "last_active_date"] = (
-        df.loc[has_close, "closed_date"].dt.to_period("M").dt.to_timestamp()
+    # Closed / paid-off: the close date; without one, the expected end date when
+    # it has passed (else every undated paid-off contract churns in the extraction
+    # month); otherwise the extraction month.
+    past_end = df["expected_end_date"].where(df["expected_end_date"] <= extraction_date)
+    ended = df["closed_date"].fillna(past_end)
+    df.loc[~is_open, "last_active_date"] = (
+        ended[~is_open].dt.to_period("M").dt.to_timestamp().fillna(extraction_month)
     )
 
     # Days since last payment (DSLP) - input for the Asset DSLP30 covenant and for

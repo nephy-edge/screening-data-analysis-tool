@@ -72,7 +72,8 @@ export function Metric({ label, value, hint, className, ...rest }: MetricProps) 
             )
           : null}
       </div>
-      <div className="sd-metric__value">{value}</div>
+      {/* Long values (e.g. $30,801,933,233) shrink to fit the card; short ones keep full size. */}
+      <div className={`sd-metric__value${typeof value === 'string' && value.length > 9 ? ' sd-metric__value--long' : ''}`}>{value}</div>
     </motion.div>
   );
 }

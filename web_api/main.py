@@ -18,6 +18,7 @@ from __future__ import annotations
 import io
 import itertools
 import json
+import logging
 import math
 import os
 import re
@@ -25,6 +26,7 @@ import secrets
 import sys
 import threading
 import time
+import traceback
 import typing
 import uuid
 from pathlib import Path
@@ -50,7 +52,14 @@ import pandas as pd
 import requests
 from dotenv import load_dotenv
 
-from config import FIELD_ALIASES, FX, REVOLVING_DEFAULTS, UE_MODEL_COST_DEFAULTS
+from config import (
+    FIELD_ALIASES,
+    FX,
+    LTV_COUNTRY_CODES,
+    RENTAL_COHORT_DEFAULTS,
+    REVOLVING_DEFAULTS,
+    UE_MODEL_COST_DEFAULTS,
+)
 from fastapi import Depends, FastAPI, File, HTTPException, Request, Response, UploadFile
 from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field, PrivateAttr, ValidationError
@@ -63,6 +72,7 @@ load_dotenv()
 
 # Same raw-upload date coercion app.py itself calls before running the
 # Lending engine (see app.py's `_coerce_dates(raw, DATE_FIELDS, dayfirst)`).
+from tamper_checks import run_tamper_checks
 from ai_client import (
     _ai_status,
     _ask_data_chatbot,
@@ -84,15 +94,22 @@ from export_workbook import (
 from report_pdf import build_report_pdf
 from share_html import build_share_html
 import warehouse
+import fx_history
 from integrations import (
     _redshift_job_status,
+    _redshift_list_all_tables,
     _redshift_list_columns,
     _redshift_list_schemas,
     _redshift_list_tables,
     _redshift_start_table_job,
     _send_slack_feedback,
 )
-from quality_checks import _lending_data_quality_checks, _rental_data_quality_checks
+from quality_checks import (
+    _lending_data_quality_checks,
+    _rental_data_quality_checks,
+    excel_swapped_dates_check,
+    unswap_excel_dates,
+)
 from summary_metrics import lending_summary_metrics, rental_summary_metrics
 
 # Supporting-document text extraction for the "Additional context for the
@@ -515,7 +532,10 @@ from template_analysis.ltv_calculator import (
 from template_analysis.ue_analysis import UeAnalysis
 
 # Rental & Subscription engine
+from rental_cohort import engine as rental_cohort_engine
+from rental_cohort import triangles as cohort_triangles
 from rental_analysis.asset_view import build_asset_view
+from rental_analysis.monthly_views import build_views as rental_build_views
 from rental_analysis.churn_analysis import ChurnAnalysis
 from rental_analysis.cohorts_for_x_or_more_loans import filter_cohorts as rental_filter_cohorts
 from rental_analysis.data_input import OPTIONAL_COLUMNS as RENTAL_OPTIONAL_COLUMNS
@@ -525,6 +545,7 @@ from rental_analysis.data_input import (
 )
 from rental_analysis.data_input import process_data_input as rental_process_data_input
 from rental_analysis.general_analysis import describe as rental_general_analysis
+from rental_analysis.general_inputs import ASSET_TYPES as RENTAL_ASSET_TYPES
 from rental_analysis.general_inputs import DEFAULT_STATUS_MAP as RENTAL_DEFAULT_STATUS_MAP
 from rental_analysis.general_inputs import GeneralInputs as RentalGeneralInputs
 from rental_analysis.lease_cohorts import build_cohorts as rental_build_cohorts
@@ -612,7 +633,17 @@ async def _require_session_middleware(request: Request, call_next):
     ):
         return JSONResponse({"detail": "Not signed in."}, status_code=401)
     started = time.monotonic()
-    response = await call_next(request)
+    error = ""
+    try:
+        response = await call_next(request)
+    except Exception as exc:
+        # An unhandled crash used to skip the usage log entirely and reach the
+        # user as a bare "failed (500)". Print the full trace for the server
+        # log (CloudWatch), record a short summary in the tracker, and tell
+        # the user what broke.
+        traceback.print_exc()
+        error = usage_log.summarise_error(exc)
+        response = JSONResponse({"detail": usage_log.describe_error(exc)}, status_code=500)
     session = _read_react_session(request)
     usage_log.log_call(
         path,
@@ -620,6 +651,7 @@ async def _require_session_middleware(request: Request, call_next):
         session["email"] if session else None,
         response.status_code,
         time.monotonic() - started,
+        error,
     )
     return response
 
@@ -627,6 +659,7 @@ async def _require_session_middleware(request: Request, call_next):
 # Canonical template fields the Lending engine requires (see LENDING_CONFIG).
 REQUIRED_FIELDS = [
     "Loan ID",
+    "Currency",
     "Disbursement Date",
     "Expected Completion Date",
     "Principal Value",
@@ -645,11 +678,10 @@ class GeneralInputsBody(BaseModel):
     # tab still use the whole book. Blank = no limit on that end.
     ltvCohortFrom: str | None = None
     ltvCohortTo: str | None = None
-    # ISO 4217 code the mapped monetary columns are denominated in. Non-USD
-    # values trigger one live FX lookup and a rescale to USD before the engine
-    # runs - mirrors app.py's portfolio_currency selectbox. "USD"/None is a
-    # no-op, so the common case never touches the network.
-    currency: str | None = None
+    # Which date each row's money columns convert to USD at (the row's
+    # currency comes from the mapped "Currency" field): "as_of" = the
+    # extraction date for every row, "row" = the row's Disbursement Date.
+    fxBasis: str = "as_of"
 
 
 class DerivedColumn(BaseModel):
@@ -702,6 +734,11 @@ class LendingAnalyseBody(BaseModel):
     ingest: LendingAnalyseIngest | None = None
     exportCharts: list[ChartSpecBody] = Field(default_factory=list)
     dedupeById: bool = False
+    segmentFilter: dict[str, list[str]] = Field(
+        default_factory=dict,
+        description="Summary tab filter: {'Country'|'Product': values to keep}. A missing or "
+        "empty list keeps every value. Applied before anything is computed.",
+    )
     selectedCohorts: list[str] | None = Field(
         default=None,
         description="Cohort month labels (e.g. '2025-06-01') to restrict the analysis to - "
@@ -720,13 +757,45 @@ class RentalGeneralInputsBody(BaseModel):
     minLoansPerCohort: int = 20
     usefulLifeYears: float = 3.0
     churnStressMultiplier: float = 1.7
+    # UE Model template costs: finance / facility fee / hedge in % p.a.;
+    # upfront / ongoing / end as % of asset cost over the life.
     fundingCostPct: float = 0.13
-    directCostPct: float = 0.02
+    facilityFeePct: float = 0.02
+    hedgeCostPct: float = 0.03
+    upfrontCostPct: float = 0.01
+    ongoingCostPct: float = 0.02
+    endCostPct: float = 0.0
     fxDevalPct: float | None = None
-    fxDiscount50pct: bool = True
+    # FX discount, max 50%; None = by risk rating (Green/Orange 50%, Red 25%).
+    fxDiscountPct: float | None = None
+    # FX tenor: "guide_24m" (useful life capped at 24m) or "useful_life".
+    fxTenorBasis: str = "guide_24m"
+    # Analyst MRR / asset cost for the subscription margin; None = from tape.
+    mrrOverCostOverride: float | None = None
+    # Analyst MRR multiplier before the asset-type cap; None = churn 3y multiple.
+    mrrMultiplierOverride: float | None = None
+    # Analyst asset loss before stress; None = 95th %ile cohort loss.
+    lossOverride: float | None = None
+    # Cohorts need this many defaulted contracts to feed the 95th %ile LTV loss.
+    minDefaultsPerCohort: int = 10
+    # LTV Calculator asset type -> sector minimum loss and max MRR multiplier.
+    assetType: str | None = None
+    # FX build-up when fxDevalPct is not entered (LTV Calculator Receivables sheet).
+    fxCountry: str | None = None
+    fxRiskRating: str = "Orange"
+    fxHedgeRate: float = 0.0
+    fxHedgeType: str = "Roll"
+    # Analyst-set LTV; None = the calculated LTV.
+    proposedLtv: float | None = None
+    # Depreciation life: "first_lease" (template) or "useful_life" (usefulLifeYears).
+    depreciationBasis: str = "first_lease"
+    # Data Checks "fix swapped dates": swap day/month back on the real-date
+    # cells Excel converted month-first (see excel_swapped_dates_check).
+    fixSwappedDates: bool = False
     debtService180d: float | None = None
     # Portfolio currency for the mapped monetary columns - see
-    # GeneralInputsBody.currency. Rescaled to USD before the engine runs.
+    # app.py's portfolio_currency selectbox. Rescaled to USD (live rate,
+    # _convert_to_usd) before the engine runs.
     currency: str | None = None
     # Client status value -> Lendable status (Open / Closed / Paid-off), from
     # the General Inputs status table (app.py's "Status mapping" editor).
@@ -926,7 +995,7 @@ _INGEST_LOCK = threading.RLock()
 _ENGINE_CACHE: dict[str, tuple[str, pd.DataFrame, tuple[Any, ...]]] = {}
 # The body fields the engine result depends on; export charts, chat history
 # and the chat-only fields don't change it, so they stay out of the key.
-_ENGINE_KEY_FIELDS = {"ingest", "generalInputs", "dedupeById", "selectedCohorts"}
+_ENGINE_KEY_FIELDS = {"ingest", "generalInputs", "dedupeById", "selectedCohorts", "segmentFilter"}
 
 
 def _cached_pipeline(model: str, body: BaseModel, run) -> tuple[Any, ...]:
@@ -1050,7 +1119,7 @@ def _parse_upload(
     that same file - openpyxl's slowness scales badly with workbook size
     since it eagerly builds an in-memory object model of the whole file."""
     if name.lower().endswith(".csv"):
-        return pd.read_csv(io.BytesIO(file_bytes)), []
+        return _drop_blank_rows(pd.read_csv(io.BytesIO(file_bytes))), []
     xls = pd.ExcelFile(io.BytesIO(file_bytes), engine="calamine")
     pickable = [s for s in xls.sheet_names if s != "_App Session"]
     if sheet is not None and sheet not in pickable:
@@ -1071,7 +1140,21 @@ def _parse_upload(
             ):
                 df = xls.parse(sheet, header=i)
                 break
-    return df, pickable
+    return _drop_blank_rows(df), pickable
+
+
+def _drop_blank_rows(df: pd.DataFrame) -> pd.DataFrame:
+    """Drop rows with nothing in them. The SC templates pre-fill helper
+    formulas (Reached T+n?, Cohort, Term) far below the data; their cached
+    value on an empty row is "", so those rows used to count as loans with
+    no dates (45k phantom loans on one real tape) and crashed the export."""
+    blank = df.isna()
+    for col in df.columns:
+        s = df[col]
+        if s.dtype == object or pd.api.types.is_string_dtype(s):
+            blank[col] = blank[col] | s.astype(str).str.strip().eq("")
+    keep = ~blank.all(axis=1)
+    return df if keep.all() else df[keep].reset_index(drop=True)
 
 
 def _frame_to_records(df: pd.DataFrame) -> list[dict[str, Any]]:
@@ -1467,6 +1550,38 @@ def redshift_tables(schema: str, database: str = "MAESTRO_SRC") -> list[str]:
         ) from exc
 
 
+@app.get("/api/redshift/all-tables")
+def redshift_all_tables(database: str = "MAESTRO_SRC") -> list[list[str]]:
+    """Every [schema, table] in `database`, for the web app's single table
+    picker (no database/schema dropdowns)."""
+    _require_warehouse()
+    if not _IDENTIFIER_RE.fullmatch(database):
+        raise HTTPException(status_code=422, detail="Database must be a plain identifier.")
+    try:
+        return _redshift_list_all_tables(database)
+    except (requests.RequestException, warehouse.WarehouseError) as exc:
+        raise HTTPException(
+            status_code=502, detail=f"Couldn't list tables from the warehouse: {exc}"
+        ) from exc
+
+
+@app.get("/api/redshift/columns")
+def redshift_columns(schema: str, table: str, database: str = "MAESTRO_SRC") -> list[str]:
+    """Every column in `database.schema.table`, for the period filter's
+    date-column dropdown."""
+    _require_warehouse()
+    if not all(_IDENTIFIER_RE.fullmatch(x) for x in (database, schema, table)):
+        raise HTTPException(
+            status_code=422, detail="Database/schema/table must be plain identifiers."
+        )
+    try:
+        return _redshift_list_columns(schema, table, database)
+    except (requests.RequestException, warehouse.WarehouseError) as exc:
+        raise HTTPException(
+            status_code=502, detail=f"Couldn't list columns from the warehouse: {exc}"
+        ) from exc
+
+
 class RedshiftFilterBody(BaseModel):
     schemaName: str = Field(..., description="Schema (e.g. 'SALMON').")
     table: str
@@ -1601,8 +1716,19 @@ async def extract_context_docs(files: list[UploadFile] = File(...)) -> list[dict
     out = []
     for f in files:
         data = await f.read()
-        out.append(document_text.extract_document_text(f.filename or "document", data))
+        doc = document_text.extract_document_text(f.filename or "document", data)
+        doc["tamperChecks"] = run_tamper_checks(f.filename or "document", data)
+        out.append(doc)
     return out
+
+
+@app.get("/api/tamper-checks/{ingest_id}")
+def tamper_checks(ingest_id: str) -> dict[str, Any]:
+    """Pass/fail document tampering tests (scripts/tamper_checks.py) on the
+    dataset file behind an ingest. Merged or warehouse-fetched data has no
+    original file, so only the generic tests apply to it."""
+    file_bytes, name = _ingest_raw_bytes(ingest_id)
+    return {"name": name, "checks": run_tamper_checks(name, file_bytes)}
 
 
 def _frame_preview(df: pd.DataFrame) -> list[list[Any]]:
@@ -1632,6 +1758,11 @@ def _frame_preview(df: pd.DataFrame) -> list[list[Any]]:
     return rows
 
 
+# A mapping value starting with this is a typed-in constant for every row
+# (e.g. "typed:KES" for Currency), not a source column name.
+TYPED_VALUE_PREFIX = "typed:"
+
+
 def _canonical_rows_from_mapping(
     raw: pd.DataFrame,
     mapping: dict[str, str],
@@ -1655,8 +1786,12 @@ def _canonical_rows_from_mapping(
     if not mapping:
         raise HTTPException(status_code=422, detail="No column mapping provided.")
     reverse: dict[str, list[str]] = {}
+    typed: dict[str, str] = {}
     for field, src in mapping.items():
         if not src:
+            continue
+        if src.startswith(TYPED_VALUE_PREFIX):
+            typed[field] = src[len(TYPED_VALUE_PREFIX) :].strip()
             continue
         reverse.setdefault(src, []).append(field)
     missing_srcs = [src for src in reverse if src not in raw.columns]
@@ -1680,7 +1815,10 @@ def _canonical_rows_from_mapping(
     # order here matches the mapping's insertion order, as before.
     if not reverse:
         return pd.DataFrame()
-    return pd.DataFrame({f: raw[src] for src, fields in reverse.items() for f in fields})
+    out = pd.DataFrame({f: raw[src] for src, fields in reverse.items() for f in fields})
+    for field, value in typed.items():
+        out[field] = value
+    return out
 
 
 def _derived_dicts(derived: list | None) -> list[dict[str, Any]]:
@@ -1907,6 +2045,12 @@ def _resolve_lending_df(body: LendingAnalyseBody) -> tuple[pd.DataFrame, str | N
     # field before dates are coerced, exactly like Streamlit.
     if body.dedupeById and "Loan ID" in df.columns:
         df = df.drop_duplicates(subset=["Loan ID"], keep="first")
+    for field in ("Country", "Product"):
+        keep = body.segmentFilter.get(field)
+        if keep and field in df.columns:
+            df = df[df[field].astype("string").str.strip().isin(keep)]
+    if df.empty:
+        raise HTTPException(status_code=422, detail="No loans match the Country/Product filter.")
     # Coerce the canonical money/numeric fields, same as app.py's Streamlit path
     # (app.py:2981-2983): a source file that quotes money with commas/thousands
     # separators ("85,000") parses as text, and the UE analysis divides these
@@ -1929,8 +2073,22 @@ def _resolve_lending_df(body: LendingAnalyseBody) -> tuple[pd.DataFrame, str | N
             # Money-with-commas/percent text ("85,000", "$1,200"): strip the
             # currency junk, then parse - same as the previous behaviour.
             df[col] = pd.to_numeric(_clean_numeric(df[col]), errors="coerce")
-    df, fx_warning = _convert_to_usd(df, body.generalInputs.currency)
-    return _coerce_lending_dates(df, LENDING_DATE_FIELDS, dayfirst=True), fx_warning
+    df = _coerce_lending_dates(df, LENDING_DATE_FIELDS, dayfirst=True)
+    gi = body.generalInputs
+    as_of = pd.Timestamp(gi.extractionDate) if gi.extractionDate else df["Disbursement Date"].max()
+    try:
+        df, fx_warning, currencies = fx_history.convert_to_usd(
+            df, sorted(CURRENCY_FIELDS), gi.fxBasis, as_of, "Disbursement Date"
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=f"Currency conversion: {exc}") from exc
+    except (requests.RequestException, warehouse.WarehouseError) as exc:
+        raise HTTPException(
+            status_code=502, detail=f"Couldn't load FX rates from Snowflake: {exc}"
+        ) from exc
+    df.attrs["fx_currencies"] = currencies
+    df.attrs["fx_rates"] = df.attrs.get("fx_rates", [])
+    return df, fx_warning
 
 
 def _compute_lending(
@@ -2011,10 +2169,85 @@ def _compute_lending(
     }
 
 
+def _ltv_by_country(df: pd.DataFrame, c: dict, body: LendingAnalyseBody) -> list[dict]:
+    """LTV Calculator inputs per mapped Country. One country: a single row
+    with the portfolio figures (no extra run), so the UI can pick its FX
+    country. 2+ countries: the same engine run on each country's loans, at the
+    whole book's extraction date. ``weight`` = share of principal
+    outstanding. ``fallback`` = too little matured data, so the portfolio's
+    interest/loss/term are used instead. ``ltvCountry`` = the calculator's
+    country name, or None when it has no FX history for this country."""
+    if "Country" not in df.columns:
+        return []
+    names = df["Country"].astype("string").str.strip()
+    codes = sorted(names.dropna().unique())
+    if not codes:
+        return []
+    known = {k.casefold(): k for k in LTV_CALC_FX_DEVAL_TABLE}
+    if len(codes) == 1:
+        code = codes[0]
+        return [
+            {
+                "country": code,
+                "ltvCountry": known.get(LTV_COUNTRY_CODES.get(code.upper(), code).casefold()),
+                "loans": int(len(df)),
+                "fallback": False,
+                "interest": c["ltv_interest"],
+                "loss": c["ltv_loss"],
+                "lossAllLoans": c["ltv_loss_all_loans"],
+                "termDays": c["ltv"].as_dict().get("Average Term"),
+                "outstanding": 0.0,
+                "weight": 1.0,
+            }
+        ]
+    gi_body = body.generalInputs.model_copy(
+        update={"extractionDate": str(c["gi"].extraction_date.date())}
+    )
+    rows = []
+    for code in codes:
+        sub = df[names == code]
+        row: dict[str, Any] = {
+            "country": code,
+            "ltvCountry": known.get(LTV_COUNTRY_CODES.get(code.upper(), code).casefold()),
+            "loans": int(len(sub)),
+        }
+        try:
+            sc = _compute_lending(sub, gi_body, body.selectedCohorts)
+            metrics = lending_summary_metrics(
+                sc["processed"], sc["gi"], sc["ue"].as_dict(), sc["ltv"].as_dict()
+            )
+            figures = {
+                "interest": sc["ltv_interest"],
+                "loss": sc["ltv_loss"],
+                "lossAllLoans": sc["ltv_loss_all_loans"],
+                "termDays": sc["ltv"].as_dict().get("Average Term"),
+            }
+            outstanding = metrics.get("principalOutstanding") or 0.0
+        except HTTPException:
+            figures, outstanding = {}, 0.0
+        row["fallback"] = any(v is None or pd.isna(v) for v in figures.values()) or not figures
+        if row["fallback"]:
+            figures = {
+                "interest": c["ltv_interest"],
+                "loss": c["ltv_loss"],
+                "lossAllLoans": c["ltv_loss_all_loans"],
+                "termDays": c["ltv"].as_dict().get("Average Term"),
+            }
+        rows.append({**row, **figures, "outstanding": float(outstanding)})
+    total = sum(r["outstanding"] for r in rows)
+    for r in rows:
+        r["weight"] = r["outstanding"] / total if total else 1 / len(rows)
+    return rows
+
+
 def _lending_pipeline(body: LendingAnalyseBody) -> tuple[pd.DataFrame, str | None, dict]:
     def run():
         df, fx_warning = _resolve_lending_df(body)
-        return df, fx_warning, _compute_lending(df, body.generalInputs, body.selectedCohorts)
+        c = _compute_lending(df, body.generalInputs, body.selectedCohorts)
+        c["currencies"] = df.attrs.get("fx_currencies", [])
+        c["fx_rates"] = df.attrs.get("fx_rates", [])
+        c["ltv_by_country"] = _ltv_by_country(df, c, body)
+        return df, fx_warning, c
 
     return _cached_pipeline("lending", body, run)
 
@@ -2313,6 +2546,9 @@ def _run_lending_engine(
             # (equal to the whole-book figures when unset).
             "ltvInterest": c["ltv_interest"],
             "ltvLoss": c["ltv_loss"],
+            # Per-country LTV inputs + weights (one row for a one-country book,
+            # empty when no Country is mapped).
+            "ltvByCountry": c.get("ltv_by_country", []),
             # The same 95th %ile with every loan counted, finished or not, and
             # the per-cohort losses behind it - the LTV tab's checkbox.
             "ltvLossAllLoans": c["ltv_loss_all_loans"],
@@ -2326,6 +2562,9 @@ def _run_lending_engine(
             # Non-fatal FX notice (selected currency had no live rate) - the
             # React Summary tab shows it; None when USD or conversion succeeded.
             "fxWarning": fx_warning,
+            # Rates used per currency (local units per 1 USD), for the banner.
+            "fxRates": c.get("fx_rates", []),
+            "fxBasis": c["gi_body"].fxBasis,
         }
     )
 
@@ -2357,7 +2596,9 @@ def _export_charts_payload(specs: list[ChartSpecBody]) -> list[dict[str, Any]]:
     ]
 
 
-def _lending_derived_data(body: LendingAnalyseBody, processed: pd.DataFrame) -> dict | None:
+def _lending_derived_data(
+    body: LendingAnalyseBody, processed: pd.DataFrame, currencies: list[str]
+) -> dict | None:
     """What the Lending export needs to write derived columns onto 'Data Input'
     as Excel formulas (see export_workbook._write_derived_data_input), or None.
     Skipped when a currency conversion was applied: the formulas would read the
@@ -2366,7 +2607,7 @@ def _lending_derived_data(body: LendingAnalyseBody, processed: pd.DataFrame) -> 
         return None
     from .derive_columns import apply_derived_columns
 
-    if (body.generalInputs.currency or "USD").upper() != "USD":
+    if any(code != "USD" for code in currencies):
         return None
     raw = _get_ingest(body.ingest.ingestId)
     if raw is None or not processed.index.is_unique:
@@ -2407,6 +2648,7 @@ def export_lending(body: LendingAnalyseBody) -> Response:
             lossRate=c["ltv_loss"],
         )
     )
+    ltv_calculator = _ltv_calc_blended(LtvCalcBody(), c["ltv_by_country"], False) or ltv_calculator
     xlsx_bytes = _build_lending_export_workbook(
         c["processed"],
         c["cohorts"],
@@ -2419,7 +2661,7 @@ def export_lending(body: LendingAnalyseBody) -> Response:
         _export_charts_payload(body.exportCharts),
         term_supplied=c["term_supplied"],
         mapping=mapping,
-        currency=body.generalInputs.currency,
+        currency=", ".join(c["currencies"]) + " (converted to USD)",
         extraction_date=c["gi"].extraction_date,
         # Same Summary figures the React Summary tab shows (summary_metrics.py),
         # so the workbook's Summary sheet can never drift from the app.
@@ -2429,7 +2671,7 @@ def export_lending(body: LendingAnalyseBody) -> Response:
         checks=_lending_data_quality_checks(
             c["processed"], c["cohorts"], LENDING_DQ_CONFIG, c["gi"], c["filtered"]
         ),
-        derived_data=_lending_derived_data(body, c["processed"]),
+        derived_data=_lending_derived_data(body, c["processed"], c["currencies"]),
         summary_cohorts=c["summary_cohorts"],
         app_layout=True,
     )
@@ -2485,6 +2727,23 @@ def _resolve_rental_df(body: RentalAnalyseBody) -> tuple[pd.DataFrame, str | Non
     if body.dedupeById and "contract_id" in df.columns:
         df = df.drop_duplicates(subset=["contract_id"], keep="first")
 
+    # Money fields stored as text ("45,75,165", "3,05,01,099") reached the engine
+    # as strings and crashed apply_fallbacks; parse them like the lending path.
+    # Non-numeric notes in a money cell ("Off B/s") become blank, so the
+    # engine's missing-value fallbacks apply.
+    for c in (
+        "downpayment",
+        "monthly_expected_payment",
+        "total_paid",
+        "cost_of_asset",
+        "total_contract_value",
+        "amount_expected_to_date",
+        "current_asset_value",
+        "recovery_amount",
+    ):
+        if c in df.columns and df[c].dtype.kind not in "iuf":
+            df[c] = pd.to_numeric(_clean_numeric(df[c]), errors="coerce")
+
     # The rental engine expects date columns as datetime (the Streamlit app
     # normalises them during ingestion); coerce here the same way, and ensure
     # absent optional date columns are real datetime64 (NaT) so the engine's
@@ -2492,15 +2751,20 @@ def _resolve_rental_df(body: RentalAnalyseBody) -> tuple[pd.DataFrame, str | Non
     # (shared with app.py) handles a column mixing formats, e.g. "11/28/2024"
     # beside "2024-08-11 00:00:00" - a bare to_datetime locks onto one format
     # and turns the rest into NaT.
+    date_cols = (
+        "start_date",
+        "expected_end_date",
+        "closed_date",
+        "asset_recovery_date",
+        "recovery_date",
+        "last_payment_date",
+    )
+    # Must see the uploaded cells before parsing: text vs real Excel dates.
+    swap_checks = excel_swapped_dates_check(df, date_cols)
+    if body.generalInputs.fixSwappedDates:
+        swap_checks = [unswap_excel_dates(df, c) for c in swap_checks]
     for c in df.columns:
-        if c in {
-            "start_date",
-            "expected_end_date",
-            "closed_date",
-            "asset_recovery_date",
-            "recovery_date",
-            "last_payment_date",
-        }:
+        if c in date_cols:
             df[c] = pd.to_datetime(detect_date(df[c]), errors="coerce")
     for c in {
         "expected_end_date",
@@ -2512,6 +2776,7 @@ def _resolve_rental_df(body: RentalAnalyseBody) -> tuple[pd.DataFrame, str | Non
         if c not in df.columns:
             df[c] = pd.Series(pd.NaT, index=df.index, dtype="datetime64[ns]")
     df, fx_warning = _convert_to_usd(df, body.generalInputs.currency)
+    df.attrs["date_swap_checks"] = swap_checks  # read by _rental_data_quality_checks
     return df, fx_warning
 
 
@@ -2553,9 +2818,25 @@ def _compute_rental(df: pd.DataFrame, gi_body: RentalGeneralInputsBody) -> dict[
         useful_life_years=gi_body.usefulLifeYears,
         churn_stress_multiplier=gi_body.churnStressMultiplier,
         funding_cost_pct=gi_body.fundingCostPct,
-        direct_cost_pct=gi_body.directCostPct,
+        facility_fee_pct=gi_body.facilityFeePct,
+        hedge_cost_pct=gi_body.hedgeCostPct,
+        upfront_cost_pct=gi_body.upfrontCostPct,
+        ongoing_cost_pct=gi_body.ongoingCostPct,
+        end_cost_pct=gi_body.endCostPct,
         fx_deval_pct=gi_body.fxDevalPct,
-        fx_discount_50pct=gi_body.fxDiscount50pct,
+        fx_discount_pct=gi_body.fxDiscountPct,
+        fx_tenor_basis=gi_body.fxTenorBasis,
+        mrr_over_cost_override=gi_body.mrrOverCostOverride,
+        mrr_multiplier_override=gi_body.mrrMultiplierOverride,
+        loss_override=gi_body.lossOverride,
+        min_defaults_per_cohort=gi_body.minDefaultsPerCohort,
+        asset_type=gi_body.assetType,
+        fx_country=gi_body.fxCountry,
+        fx_risk_rating=gi_body.fxRiskRating,
+        fx_hedge_rate=gi_body.fxHedgeRate,
+        fx_hedge_type=gi_body.fxHedgeType,
+        proposed_ltv=gi_body.proposedLtv,
+        depreciation_basis=gi_body.depreciationBasis,
         debt_service_180d=gi_body.debtService180d,
     )
     gi_calc = gi.as_calc_dict()
@@ -2570,12 +2851,17 @@ def _compute_rental(df: pd.DataFrame, gi_body: RentalGeneralInputsBody) -> dict[
         cohorts = rental_build_cohorts(processed, gi_calc)
         filtered = rental_filter_cohorts(cohorts, gi_calc["min_loans_per_cohort"])
         churn = ChurnAnalysis(cohorts, gi_calc)
-        ue = RentalUeAnalysis(processed, av, curve, gi_calc, churn)
         ltv = RentalLtvAnalysis(processed, churn, gi_calc, av)
+        ue = RentalUeAnalysis(
+            processed, av, curve, gi_calc, churn, resale_rate=ltv.expected_resale_value()
+        )
         ts = build_ts_covenants(
             ue.as_dict(), ltv.as_dict(), curve, gi_calc.get("debt_service_180d")
         )
         general_data = rental_general_analysis(processed)
+        # Views tab: the Tableau asset-subscription monthly series that a
+        # snapshot tape can reproduce (see rental_analysis.monthly_views).
+        views = rental_build_views(processed, av, gi_calc)
     except Exception as exc:  # engine failures -> 422 so the UI can surface them
         raise HTTPException(status_code=422, detail=f"Analysis failed: {exc}") from exc
 
@@ -2592,6 +2878,7 @@ def _compute_rental(df: pd.DataFrame, gi_body: RentalGeneralInputsBody) -> dict[
         "churn": churn,
         "ts": ts,
         "general_data": general_data,
+        "views": views,
     }
 
 
@@ -2639,6 +2926,64 @@ def ingest_status_values(body: StatusValuesBody) -> dict[str, Any]:
     }
 
 
+class CurrencyProfileBody(BaseModel):
+    ingest: LendingAnalyseIngest
+
+
+@app.post("/api/ingest/currency-profile")
+def ingest_currency_profile(body: CurrencyProfileBody) -> dict[str, Any]:
+    """Lending mapping-screen helper. ``suggestedCurrency``: the first source
+    column whose values are mostly known currency codes (only when nothing
+    is mapped to Currency yet). ``currencies``/``countries``/``products``:
+    distinct values with counts of whatever is mapped to each, with
+    ``unknownCurrencies`` listing codes the FX history doesn't hold."""
+    raw = _get_ingest(body.ingest.ingestId)
+    if raw is None:
+        raise HTTPException(status_code=404, detail="ingestId not found (upload may have expired).")
+    try:
+        codes = fx_history.known_currencies()
+    except (requests.RequestException, warehouse.WarehouseError) as exc:
+        raise HTTPException(
+            status_code=502, detail=f"Couldn't load currency codes from Snowflake: {exc}"
+        ) from exc
+    mapping = {
+        k: v
+        for k, v in body.ingest.mapping.items()
+        if k in ("Currency", "Country", "Product", "Disbursement Date") and v
+    }
+    suggested = None
+    if "Currency" not in mapping:
+        suggested = next(
+            (
+                c
+                for c in raw.columns
+                if not pd.api.types.is_numeric_dtype(raw[c])
+                and fx_history.looks_like_currency(raw[c], codes)
+            ),
+            None,
+        )
+    out: dict[str, Any] = {"suggestedCurrency": suggested}
+    mapped = (
+        _canonical_rows_from_mapping(raw, mapping, _derived_dicts(body.ingest.derivedColumns))
+        if mapping
+        else pd.DataFrame()
+    )
+    profiled = (("Currency", "currencies"), ("Country", "countries"), ("Product", "products"))
+    for field, key in profiled:
+        out[key] = fx_history.column_profile(mapped[field]) if field in mapped.columns else []
+    out["unknownCurrencies"] = [
+        v["value"] for v in out["currencies"] if v["value"].upper() not in codes | {"USD"}
+    ]
+    # Latest disbursement date: the default extraction date (the tape's cut-off).
+    out["maxDisbursementDate"] = None
+    if "Disbursement Date" in mapped.columns:
+        latest = _coerce_lending_dates(
+            mapped[["Disbursement Date"]], {"Disbursement Date"}, dayfirst=True
+        )["Disbursement Date"].max()
+        out["maxDisbursementDate"] = None if pd.isna(latest) else str(latest.date())
+    return out
+
+
 @app.post("/api/analyse/rental")
 def analyse_rental(body: RentalAnalyseBody) -> dict[str, Any]:
     df, fx_warning, c = _rental_pipeline(body)
@@ -2646,6 +2991,7 @@ def analyse_rental(body: RentalAnalyseBody) -> dict[str, Any]:
     checks = _rental_data_quality_checks(
         df, c["cohorts"], RENTAL_DQ_CONFIG, c["gi"], c["filtered"], ue_data
     )
+    ue_data["cashflows"] = _frame_to_records(c["ue"].cashflow_table())
 
     return _json_safe(
         {
@@ -2657,8 +3003,37 @@ def analyse_rental(body: RentalAnalyseBody) -> dict[str, Any]:
             "ltv": ltv_data,
             "churn": churn_data,
             "ts": c["ts"],
+            "ltvOptions": {
+                "assetTypes": list(RENTAL_ASSET_TYPES),
+                "countries": LTV_CALC_COUNTRIES,
+                "fxRiskRatings": LTV_CALC_FX_RISK_RATINGS,
+                "hedgeTypes": LTV_CALC_HEDGE_TYPES,
+            },
             "general": c["general_data"],
             "assetView": _frame_to_records(c["av"].reset_index()),
+            # Per-contract rows behind each Asset View row (expandable there).
+            "assetContracts": _frame_to_records(
+                c["processed"]
+                .loc[
+                    c["processed"]["asset_id"].notna(),
+                    [
+                        col
+                        for col in (
+                            "asset_id",
+                            "contract_id",
+                            "start_date",
+                            "expected_end_date",
+                            "closed_date",
+                            "status",
+                            "monthly_expected_payment",
+                            "amount_expected_to_date",
+                            "total_paid",
+                        )
+                        if col in c["processed"].columns
+                    ],
+                ]
+                .sort_values(["asset_id", "start_date"])
+            ),
             "cohortRows": _frame_to_records(c["filtered"].reset_index()),
             # Margin / lease tenor per cohort for the UE Overview charts, on the
             # same cohorts as cohortRows.
@@ -2671,6 +3046,17 @@ def analyse_rental(body: RentalAnalyseBody) -> dict[str, Any]:
             # tab's "High level repayment curve" chart + table, mirroring app.py's
             # tabs[3] (Unit Economics Analysis).
             "curveRows": _frame_to_records(c["curve"]),
+            # Views tab: monthly asset value / utilisation / churn, recovery by
+            # default cohort, latest-6-month product features, DSLP30 at
+            # extraction, plus the dashboard panels a snapshot can't rebuild.
+            "views": {
+                "months": _frame_to_records(c["views"]["months"]),
+                "recovery": _frame_to_records(c["views"]["recovery"]),
+                "features": c["views"]["features"],
+                "dslp30": c["views"]["dslp30"],
+                "unavailable": c["views"]["unavailable"],
+                "panel": _frame_to_records(c["views"]["panel"]),
+            },
             "checks": checks,
             "summaryMetrics": rental_summary_metrics(
                 c["processed"], c["av"], c["gi"], ue_data, ltv_data, c["ts"]
@@ -2892,6 +3278,17 @@ def ltv_calculator(body: LtvCalcBody) -> dict[str, Any]:
     return _ltv_calculator_payload(body)
 
 
+def _rental_export_tamper(body: RentalAnalyseBody) -> list[dict] | None:
+    """Data Checks -> Tamper Checks for the export; None without an upload."""
+    if not body.ingest:
+        return None
+    try:
+        file_bytes, name = _ingest_raw_bytes(body.ingest.ingestId)
+    except Exception:  # merged / expired ingest: the sub-tab shows nothing either
+        return None
+    return run_tamper_checks(name, file_bytes)
+
+
 @app.post("/api/export/rental")
 def export_rental(body: RentalAnalyseBody) -> Response:
     """Same request shape as /api/analyse/rental (rows or ingest+mapping), but
@@ -2922,6 +3319,11 @@ def export_rental(body: RentalAnalyseBody) -> Response:
         checks=_rental_data_quality_checks(
             c["processed"], c["cohorts"], RENTAL_DQ_CONFIG, c["gi"], c["filtered"], ue_data
         ),
+        # The React tabs and sub-tabs the export mirrors.
+        views=c["views"],
+        ue_cohorts=rental_ue_by_cohort(c["processed"], c["gi_calc"]),
+        cashflows=c["ue"].cashflow_table(),
+        tamper=_rental_export_tamper(body),
     )
     if body.chatHistory:
         xlsx_bytes = _add_chat_history_sheet(xlsx_bytes, body.chatHistory)
@@ -3032,6 +3434,92 @@ def revolving_options() -> dict[str, Any]:
     }
 
 
+class RentalCohortInputsBody(BaseModel):
+    """Typed-in averages for the Aggregate cohort / monthly format."""
+
+    assetCost: float = Field(0.0, ge=0)
+    usefulLifeMonths: int = Field(0, ge=0, le=240)
+    charge: float = Field(0.0, ge=0)
+    chargePeriod: Literal["day", "week", "month"] = "month"
+    deposit: float = Field(0.0, ge=0)
+    collectionsIncludeDeposit: bool = True
+    opexPerActiveAsset: float = Field(0.0, ge=0)
+    variableCostPct: float = Field(0.0, ge=0, le=100)
+
+
+class RentalCohortAnalyseBody(BaseModel):
+    ingest: LendingAnalyseIngest
+    inputs: RentalCohortInputsBody = Field(default_factory=RentalCohortInputsBody)
+
+
+class RentalCohortTrianglesBody(BaseModel):
+    files: dict[str, str] = Field(
+        ...,
+        description="Measure (active_assets, amount_collected, ...) -> ingestId of its triangle.",
+    )
+
+
+@app.post("/api/rental-cohort/triangles")
+def rental_cohort_triangles(body: RentalCohortTrianglesBody) -> dict[str, Any]:
+    """Convert uploaded cohort triangles (one file per measure, columns M0..Mn)
+    into one long cohort x report month dataset, registered as a normal ingest."""
+    unknown = [k for k in body.files if k not in cohort_triangles.MEASURES]
+    if unknown:
+        raise HTTPException(status_code=422, detail=f"Unknown measure(s): {', '.join(unknown)}")
+    frames = {}
+    for measure, ingest_id in body.files.items():
+        df = _get_ingest(ingest_id)
+        if df is None:
+            raise HTTPException(
+                status_code=404, detail=f"{measure}: upload not found (it may have expired)."
+            )
+        frames[measure] = df
+    try:
+        long, notes = cohort_triangles.to_long(frames)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    out = _json_safe(_register_ingest(None, "cohort_triangles_converted.csv", df=long))
+    out["notes"] = notes
+    return out
+
+
+@app.post("/api/analyse/rental-cohort")
+def analyse_rental_cohort(body: RentalCohortAnalyseBody) -> dict[str, Any]:
+    """Aggregate cohort / monthly data: monthly, cohort and per-asset UE views
+    (rental_and_subscription/rental_cohort/engine.py)."""
+    raw = _get_ingest(body.ingest.ingestId)
+    if raw is None:
+        raise HTTPException(status_code=404, detail="ingestId not found (upload may have expired).")
+    df = _canonical_rows_from_mapping(
+        raw, body.ingest.mapping, _derived_dicts(body.ingest.derivedColumns)
+    )
+    gi = body.inputs
+    try:
+        r = rental_cohort_engine.run(
+            df,
+            asset_cost=gi.assetCost,
+            useful_life_months=gi.usefulLifeMonths,
+            charge=gi.charge,
+            charge_period=gi.chargePeriod,
+            deposit=gi.deposit,
+            collections_include_deposit=gi.collectionsIncludeDeposit,
+            projection_window_months=int(RENTAL_COHORT_DEFAULTS["projection_window_months"]),
+            opex_per_active_asset=gi.opexPerActiveAsset,
+            variable_cost_pct=gi.variableCostPct / 100,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return _json_safe(
+        {
+            "summary": r["summary"],
+            "monthly": _frame_to_records(r["monthly"]),
+            "cohorts": _frame_to_records(r["cohorts"]),
+            "curve": _frame_to_records(r["curve"]),
+            "warnings": r["warnings"],
+        }
+    )
+
+
 @app.post("/api/analyse/revolving")
 def analyse_revolving(body: RevolvingAnalyseBody) -> dict[str, Any]:
     _, _, c = _revolving_pipeline(body)
@@ -3137,6 +3625,63 @@ def _html_response(
     )
 
 
+def _ltv_calc_blended(base: LtvCalcBody, rows: list[dict], use_all: bool) -> dict | None:
+    """Exports for a multi-country book: run the LTV Calculator per country
+    (as the React LTV tab does) and blend the numeric results by each
+    country's principal-outstanding weight. Returns the blended payload with
+    a "byCountry" list, or None for a single-country book."""
+    if len(rows) < 2:
+        return None
+    per = []
+    for r in rows:
+        calc = None
+        if r.get("ltvCountry"):
+            calc = _ltv_calculator_payload(
+                base.model_copy(
+                    update={
+                        "country": r["ltvCountry"],
+                        "averageInterest": r.get("interest"),
+                        "termDays": r.get("termDays"),
+                        "lossRate": r.get("lossAllLoans") if use_all else r.get("loss"),
+                    }
+                )
+            )
+        per.append((r, calc))
+    priced = [(r, c) for r, c in per if c and c.get("ok") and c.get("result")]
+    total = sum(r["weight"] for r, _ in priced)
+    if not priced or total <= 0:
+        return None
+
+    def avg(vals: list) -> Any:
+        if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in vals):
+            return sum(v * r["weight"] for v, (r, _) in zip(vals, priced)) / total
+        return vals[0]
+
+    first = priced[0][1]
+    result = {k: avg([c["result"].get(k) for _, c in priced]) for k in first["result"]}
+    result["notes"] = []
+    return {
+        **first,
+        "country": "Blended (all countries)",
+        "greenInterest": avg([c["greenInterest"] for _, c in priced]),
+        "greenLoss": avg([c["greenLoss"] for _, c in priced]),
+        "greenTermBucket": avg([c["greenTermBucket"] for _, c in priced]),
+        "lossRateFallbackNotes": [],
+        "result": result,
+        "fxCountryData": None,
+        "byCountry": [
+            {
+                "country": r["country"],
+                "ltvCountry": r.get("ltvCountry"),
+                "loans": r.get("loans"),
+                "weight": r["weight"],
+                "result": c.get("result") if c and c.get("ok") else None,
+            }
+            for r, c in per
+        ],
+    }
+
+
 @app.post("/api/export/html/lending")
 def export_html_lending(
     body: LendingAnalyseBody,
@@ -3155,6 +3700,10 @@ def export_html_lending(
                 "lossRate": result.get("ltvLossAllLoans") if use_all else result.get("ltvLoss"),
             }
         )
+    )
+    ltv_calc = (
+        _ltv_calc_blended(ltv or LtvCalcBody(), result.get("ltvByCountry") or [], use_all)
+        or ltv_calc
     )
     return _html_response("lending", result, body.generalInputs.model_dump(), ltv_calc, pdf, label)
 
@@ -3666,7 +4215,12 @@ def _build_lending_chat_context_lite(
         f"Data extraction date: {gi.extraction_date.date()}. "
         f"Days after term (T+3 cutoff): {gi.days_after_term}.",
         f"Minimum loans per cohort (template threshold): {gi.min_loans_per_cohort}.",
-        f"Currency: {c['gi_body'].currency or 'as uploaded'}."
+        f"Currency: {', '.join(c['currencies'])}, converted to USD at "
+        + (
+            "each loan's disbursement date."
+            if c["gi_body"].fxBasis == "row"
+            else "the extraction date."
+        )
         + (f" FX warning: {fx_warning}" if fx_warning else ""),
         "",
         "## Summary tab",
@@ -4000,6 +4554,19 @@ class SaveProfileBody(BaseModel):
     viewState: dict[str, Any] = Field(default_factory=dict)
 
 
+def _storage_failure(action: str, identity: str, exc: Exception) -> HTTPException:
+    """A storage (S3) failure as a readable 502 plus a log line with the full
+    traceback, instead of a bare 500 the app can only show as "Engine request
+    failed (500)"."""
+    logging.getLogger("uvicorn.error").exception(
+        "Could not %s for %r (bucket %r): %s", action, identity, s3_store._bucket(), exc
+    )
+    return HTTPException(
+        status_code=502,
+        detail=f"Could not {action} ({type(exc).__name__}: {str(exc)[:200]}).",
+    )
+
+
 @app.post("/api/profiles/save")
 def save_profile(
     body: SaveProfileBody, identity: str = Depends(_require_identity)
@@ -4008,22 +4575,25 @@ def save_profile(
     the caller's identity, for the "Resume my saved session" picker -
     scripts/s3_store.py does the actual persistence (unmodified)."""
     upload_bytes, upload_name = _ingest_raw_bytes(body.ingestId)
-    s3_store.save_profile(
-        identity,
-        body.sessionId,
-        upload_bytes=upload_bytes,
-        upload_name=upload_name,
-        label=body.label or upload_name,
-        mapping=body.mapping,
-        currency=None,
-        gi_overrides=body.generalInputs,
-        chat_history=[m.model_dump() for m in body.chatHistory],
-        analysis_context=body.analysisContext,
-        analysis_result=body.analysisResult,
-        ingest_info=INGEST_INFO.get(body.ingestId),
-        derived_columns=_derived_dicts(body.derivedColumns),
-        view_state=body.viewState,
-    )
+    try:
+        s3_store.save_profile(
+            identity,
+            body.sessionId,
+            upload_bytes=upload_bytes,
+            upload_name=upload_name,
+            label=body.label or upload_name,
+            mapping=body.mapping,
+            currency=None,
+            gi_overrides=body.generalInputs,
+            chat_history=[m.model_dump() for m in body.chatHistory],
+            analysis_context=body.analysisContext,
+            analysis_result=body.analysisResult,
+            ingest_info=INGEST_INFO.get(body.ingestId),
+            derived_columns=_derived_dicts(body.derivedColumns),
+            view_state=body.viewState,
+        )
+    except Exception as exc:
+        raise _storage_failure("save this run", identity, exc) from exc
     _PROFILES_CACHE.pop(identity, None)
     return {"ok": True}
 
@@ -4044,7 +4614,23 @@ def list_profiles(identity: str = Depends(_require_identity)) -> list[dict[str, 
     cached = _PROFILES_CACHE.get(identity)
     if cached and time.time() - cached[0] < _PROFILES_CACHE_TTL:
         return cached[1]
-    result = s3_store.list_profiles(identity)
+    try:
+        result = s3_store.list_profiles(identity, strict=True)
+    except Exception as exc:
+        # An unreadable bucket used to look exactly like "no saved runs", so say so
+        # (and say where we looked) instead of returning an empty list.
+        logging.getLogger("uvicorn.error").warning(
+            "Could not list saved runs for %r (bucket %r, prefix %r): %s: %s",
+            identity,
+            s3_store._bucket(),
+            s3_store._user_sessions_prefix(identity),
+            type(exc).__name__,
+            exc,
+        )
+        raise HTTPException(
+            status_code=502,
+            detail=f"Could not read saved runs from storage ({type(exc).__name__}).",
+        ) from exc
     _PROFILES_CACHE[identity] = (time.time(), result)
     return result
 
@@ -4077,20 +4663,23 @@ def create_share(
     load (no allow-list - matches s3_store.create_share's documented
     behaviour). Returns the token; the frontend turns it into a link."""
     upload_bytes, upload_name = _ingest_raw_bytes(body.ingestId)
-    token = s3_store.create_share(
-        identity,
-        upload_bytes=upload_bytes,
-        upload_name=upload_name,
-        mapping=body.mapping,
-        currency=None,
-        gi_overrides=body.generalInputs,
-        chat_history=[m.model_dump() for m in body.chatHistory],
-        analysis_context=body.analysisContext,
-        analysis_result=body.analysisResult,
-        ingest_info=INGEST_INFO.get(body.ingestId),
-        view_state=body.viewState,
-        derived_columns=_derived_dicts(body.derivedColumns),
-    )
+    try:
+        token = s3_store.create_share(
+            identity,
+            upload_bytes=upload_bytes,
+            upload_name=upload_name,
+            mapping=body.mapping,
+            currency=None,
+            gi_overrides=body.generalInputs,
+            chat_history=[m.model_dump() for m in body.chatHistory],
+            analysis_context=body.analysisContext,
+            analysis_result=body.analysisResult,
+            ingest_info=INGEST_INFO.get(body.ingestId),
+            view_state=body.viewState,
+            derived_columns=_derived_dicts(body.derivedColumns),
+        )
+    except Exception as exc:
+        raise _storage_failure("create the share link", identity, exc) from exc
     return {"token": token}
 
 

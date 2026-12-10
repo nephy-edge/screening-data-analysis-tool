@@ -30,7 +30,7 @@ Churn (per cohort month): contracts whose last active month is that month / cont
 Stressed churn: 95th %ile churn x churn stress multiplier, capped at 100%.
 MRR survival multipliers (n = 12, 24, 36 months): (1 - (1 - c)^(n + 1)) / c with c = stressed churn; total = 1 / c.
 Defaulted contracts > 3mo: contracts closed at least N months (General Inputs, months since default) before the extraction date.
-% recovered: defaulted contracts whose asset was redeployed / all defaulted contracts (a count, not a value). Loss (non-recoverability) = 1 - % recovered.
+% recovered: defaulted contracts whose asset was repossessed, insured/sold or re-leased / all defaulted contracts (a count, not a value). Defaulted = closed before term, not paid-off. Loss (non-recoverability) = 1 - % recovered.
 Recoverability (95th %ile): from recovery amounts / lendable asset value at default when recovery amounts exist, otherwise falls back to % recovered.
 Subscription margin: MRR (DSLP30-eligible MRR when payment dates exist) / sum of cost of asset. Subscription support: subscription margin x min(3-year MRR multiplier, 6), capped at 100%.
 Asset-value LTV: min((Recoverability 95th %ile + subscription support, capped at 100%) / (1 + FX devaluation), 95%); FX devaluation is the General Inputs value, halved when the 50% discount is on, and 0 when blank.
@@ -140,9 +140,11 @@ def _build_rental_chat_context(
         f"Margin: {fmt(ue_data['margin'])}. Utilisation Rate: {fmt(ue_data['utilisation_rate'])}.",
         f"PvD: {fmt(ue_data['pvd'])}. Historical % Collected on Principal: "
         + fmt(ue_data["historical_pct_collected_on_principal"]),
-        f"Funding cost (% p.a.): {fmt(ue_data['funding_cost_pct'], '{:.2%}')}. "
-        f"Direct cost (% p.a.): {fmt(ue_data['direct_cost_pct'], '{:.2%}')}. "
-        f"Net UE margin (after funding + direct costs): {fmt(ue_data['net_margin'])}.",
+        f"Cost of finance (% p.a.): {fmt(ue_data['cost_of_finance_pct'], '{:.2%}')}. "
+        f"Variable costs (% of asset cost): {fmt(ue_data['variable_costs_pct'], '{:.2%}')}. "
+        f"Gross IRR: {fmt(ue_data['irr_gross'])}. "
+        f"Net UE (cash flow): {fmt(ue_data['net_ue_cash_flow'])}. "
+        f"Net UE (product margin): {fmt(ue_data['net_margin'])}.",
         "",
         "## Churn Analysis",
         f"95th %ile monthly churn: {fmt(ca_data['pctile_95'], '{:.2%}')}. Average monthly churn: "
@@ -158,14 +160,15 @@ def _build_rental_chat_context(
         f"Defaulted last 12m: {fmt(ltv_data['n_defaulted_last_12m'], '{:.0f}')}.",
         f"% recovered: {fmt(ltv_data['pct_recovered'])}. Recovery Rate (12m): "
         + fmt(ltv_data["pct_recovered_last_12m"]),
-        f"Recoverability (95th %ile): {fmt(ltv_data['recoverability_pctile_95'])}. "
+        f"Loss (95th %ile cohort): {fmt(ltv_data['loss_pctile_95'])}. "
+        f"Expected resale value: {fmt(ltv_data['expected_resale_value'])}. "
         f"Loss (non-recoverability): {fmt(ltv_data['loss_non_recoverability'])}.",
         f"MRR: {fmt(ltv_data['mrr'], '{:,.0f}')}. MRR (active <= DSLP30): "
         + fmt(ltv_data["mrr_dslp30"], "{:,.0f}"),
         f"Subscription margin: {fmt(ltv_data['subscription_margin'], '{:.2%}')}. "
         f"Subscription support: {fmt(ltv_data['subscription_support'], '{:.2%}')}. "
         f"MRR Multiplier (3y): {fmt(ltv_data['mrr_multiplier'], '{:.2f}')}.",
-        f"Asset-value LTV (max 95%): {fmt(ltv_data['ltv_asset_value'], '{:.1%}')} with "
+        f"Asset-value LTV (no cap): {fmt(ltv_data['ltv_asset_value'], '{:.1%}')} with "
         f"FX devaluation of {fmt(ltv_data['fx_deval_used'], '{:.2%}')}.",
         "",
         "## Covenants",

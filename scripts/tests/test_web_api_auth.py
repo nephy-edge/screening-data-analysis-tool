@@ -33,7 +33,9 @@ def client():
 def seen(monkeypatch):
     """Record the identity s3_store is actually called with."""
     calls = []
-    monkeypatch.setattr(m.s3_store, "list_profiles", lambda ident: calls.append(ident) or [])
+    monkeypatch.setattr(
+        m.s3_store, "list_profiles", lambda ident, strict=False: calls.append(ident) or []
+    )
     monkeypatch.setattr(
         m.s3_store, "load_profile", lambda ident, sid, **kw: calls.append(ident) or None
     )

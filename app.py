@@ -85,6 +85,7 @@ from quality_checks import (  # noqa: E402
     _rental_data_quality_checks,
     _validate_mapping,
 )
+from tamper_checks import run_batch as _run_tamper_batch  # noqa: E402
 from summary_metrics import (  # noqa: E402
     lending_summary_metrics,
     rental_summary_metrics,
@@ -1057,6 +1058,49 @@ def _render_variance_escalation(
             st.rerun()
         else:
             st.error(f"Could not escalate: {err}")
+
+
+def _render_tamper_checks() -> None:
+    """Pass/fail tampering tests on every uploaded file (loan tape from the
+    local uploader plus supporting documents). Cached per set of files."""
+    st.subheader("Tamper Checks")
+    files = list(st.session_state.get("uploader") or []) + list(
+        st.session_state.get("context_files") or []
+    )
+    if not files:
+        st.info(
+            "No uploaded files to check. Tamper checks run on files uploaded "
+            "from your computer (loan tape and supporting documents)."
+        )
+        return
+    key = tuple(sorted(f.file_id for f in files))
+    if st.session_state.get("tamper_key") != key:
+        st.session_state["tamper_results"] = _run_tamper_batch(
+            [(f.name, _read_uploaded_bytes(f)) for f in files]
+        )
+        st.session_state["tamper_key"] = key
+    results = st.session_state["tamper_results"]
+    st.caption(
+        "Indicators, not proof: a genuine file can fail a test (for example after "
+        "being re-saved). Investigate fails before relying on the file."
+    )
+    for name, checks in results.items():
+        df = pd.DataFrame(checks)
+        fails = int((df["Result"] == "Fail").sum())
+        passes = int((df["Result"] == "Pass").sum())
+        label = f"{'⚠️' if fails else '✅'} {name} - {passes} passed, {fails} failed"
+        with st.expander(label, expanded=bool(fails)):
+            st.dataframe(
+                df.style.map(
+                    lambda v: {
+                        "Pass": "color:#2e7d32;font-weight:600",
+                        "Fail": "color:#c62828;font-weight:600",
+                    }.get(v, "color:#888"),
+                    subset=["Result"],
+                ),
+                width="stretch",
+                hide_index=True,
+            )
 
 
 def _render_data_quality_checks(
@@ -2694,15 +2738,15 @@ with st.container(border=True):
                 "of funding and direct costs).",
             )
         with fc2:
-            direct_cost_pct = st.number_input(
-                "Direct cost (% p.a.)",
-                value=float(restored_gi.get("direct_cost_pct", 0.02)),
+            ongoing_cost_pct = st.number_input(
+                "Ongoing costs (% of asset cost over life)",
+                value=float(restored_gi.get("ongoing_cost_pct", 0.02)),
                 min_value=0.0,
                 max_value=1.0,
                 step=0.01,
                 format="%.4f",
-                help="Direct operating/service cost, per annum, as a share of the asset cost - "
-                "netted out of the UE margin over the useful life.",
+                help="UE Model template: ongoing credit/payments operational costs, as a share "
+                "of the asset cost over the life, spread evenly over the term.",
             )
         with fc3:
             debt_service_180d = st.number_input(
@@ -2728,12 +2772,46 @@ with st.container(border=True):
                 "used as the FX-risk component of the asset-value LTV. Enter 0 to ignore FX.",
             )
         with xf2:
-            fx_discount_50pct = st.checkbox(
-                "Apply max 50% FX discount",
-                value=restored_gi.get("fx_discount_50pct", True),
-                help="The Guide applies a max 50% discount to the FX devaluation when the asset is "
-                "priced/traded in a stable currency locally. Uncheck to apply the full devaluation.",
+            fx_discount_pct = st.number_input(
+                "FX discount (blank = by FX risk rating)",
+                value=restored_gi.get("fx_discount_pct"),
+                min_value=0.0,
+                max_value=0.5,
+                step=0.05,
+                format="%.2f",
+                help="Discount on the FX devaluation, max 50%. Blank = LTV Calculator v3 by macro "
+                "FX risk rating (Green/Orange 50%, Red 25%) on the country build-up; a typed-in FX "
+                "devaluation is then used as-is.",
             )
+            mrr_over_cost_override = st.number_input(
+                "MRR / asset cost override (blank = from tape)",
+                value=restored_gi.get("mrr_over_cost_override"),
+                min_value=0.0,
+                max_value=1.0,
+                step=0.005,
+                format="%.4f",
+                help="Monthly collections over asset cost used for the subscription margin. "
+                "Blank = 12-month average contracted MRR / cost x collection rate from the tape.",
+            )
+            mrr_multiplier_override = st.number_input(
+                "MRR multiplier override (blank = churn 3y multiple)",
+                value=restored_gi.get("mrr_multiplier_override"),
+                min_value=0.0,
+                step=0.1,
+                format="%.2f",
+                help="Months of MRR counted as subscription support, before the asset-type cap. "
+                "Blank = the stressed-churn 3-year MRR multiple from the tape.",
+            )
+        loss_override = st.number_input(
+            "Asset loss override (blank = 95th %ile cohort loss)",
+            value=restored_gi.get("loss_override"),
+            min_value=0.0,
+            max_value=1.0,
+            step=0.01,
+            format="%.4f",
+            help="Loss (non-recoverability) used in the asset-value LTV, before the 1.7x stress "
+            "and sector minimum. Leave blank to use the 95th percentile cohort loss from the data.",
+        )
         st.subheader("Lendable status labels")
         sc1, sc2, sc3 = st.columns(3)
         with sc1:
@@ -2812,10 +2890,13 @@ if submitted:
                     "closed_label": closed_label,
                     "paidoff_label": paidoff_label,
                     "funding_cost_pct": funding_cost_pct,
-                    "direct_cost_pct": direct_cost_pct,
+                    "ongoing_cost_pct": ongoing_cost_pct,
                     "debt_service_180d": debt_service_180d if debt_service_180d else None,
                     "fx_deval_pct": fx_deval_pct if fx_deval_pct else None,
-                    "fx_discount_50pct": fx_discount_50pct,
+                    "fx_discount_pct": fx_discount_pct,
+                    "mrr_over_cost_override": mrr_over_cost_override,
+                    "mrr_multiplier_override": mrr_multiplier_override,
+                    "loss_override": loss_override,
                 }
             )
         st.session_state["analysis_gi_overrides"] = overrides
@@ -2909,8 +2990,8 @@ def _compute_rental_analysis(raw, gi_calc):
     cohorts = build_cohorts(df, gi_calc)
     filtered = filter_cohorts(cohorts, gi_calc["min_loans_per_cohort"])
     churn = ChurnAnalysis(cohorts, gi_calc)
-    ue = UeAnalysis(df, av, curve, gi_calc, churn)
     ltv = LtvAnalysis(df, churn, gi_calc, av)
+    ue = UeAnalysis(df, av, curve, gi_calc, churn, resale_rate=ltv.expected_resale_value())
     ts = build_ts_covenants(ue.as_dict(), ltv.as_dict(), curve, gi_calc.get("debt_service_180d"))
     ue_data, ltv_data, ca_data = ue.as_dict(), ltv.as_dict(), churn.as_dict()
     return (
@@ -3775,7 +3856,7 @@ if is_lending:
 
     with tabs[1]:
         st.subheader("Data Checks")
-        data_tab, checks_tab = st.tabs(["Data Input", "Checks"])
+        data_tab, checks_tab, tamper_tab = st.tabs(["Data Input", "Checks", "Tamper Checks"])
         with data_tab:
             st.caption(
                 f"{len(raw):,} rows x {len(raw.columns):,} columns uploaded. "
@@ -3790,6 +3871,8 @@ if is_lending:
                 "escalate_variance",
                 file_name,
             )
+        with tamper_tab:
+            _render_tamper_checks()
 
 
 else:
@@ -3828,9 +3911,9 @@ else:
         st.subheader("LTV & UE highlights")
         z1, z2, z3, z4 = st.columns(4)
         z1.metric(
-            "Asset LTV (max 95%)",
+            "Asset LTV",
             fmt(_summary["assetLtv"], "{:.1%}"),
-            help="Guide asset-value LTV: (recoverability + subscription support)/(1 + FX), capped at 95%.",
+            help="Asset-value LTV: resale value / (1 + FX) x (1 + subscription support). No cap.",
         )
         z2.metric(
             "Net UE margin",
@@ -3873,9 +3956,19 @@ else:
                     "Total cash collected from customers to date.",
                 ),
                 (
+                    "Average Monthly Collected",
+                    fmt(_summary["avgMonthlyCollected"], "${:,.0f}"),
+                    "Total collected divided by the months from the earliest contract start to the tape as-of date.",
+                ),
+                (
                     "Total Cost of Assets",
                     f"${_summary['totalCostOfAssets']:,.0f}",
                     "Total acquisition cost of the assets.",
+                ),
+                (
+                    "Average Cost per Asset",
+                    fmt(_summary["avgCostPerAsset"], "${:,.0f}"),
+                    "Mean acquisition cost per unique asset (each asset counted once).",
                 ),
                 (
                     "Downpayment %",
@@ -3908,7 +4001,7 @@ else:
 
     with tabs[1]:
         st.subheader("Data Checks")
-        data_tab, checks_tab = st.tabs(["Data Input", "Checks"])
+        data_tab, checks_tab, tamper_tab = st.tabs(["Data Input", "Checks", "Tamper Checks"])
         with data_tab:
             st.caption(
                 f"{len(df):,} rows x {len(df.columns):,} columns. Includes all Lendable-derived columns."
@@ -3922,6 +4015,8 @@ else:
                 "escalate_variance_rental",
                 file_name,
             )
+        with tamper_tab:
+            _render_tamper_checks()
 
     with tabs[2]:
         st.subheader("Asset View")
@@ -3945,12 +4040,10 @@ else:
             "Monthly Observed Repayment", fmt(ue_data["monthly_observed_repayment"], "{:.2%}")
         )
         c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Funding Cost (% p.a.)", fmt(ue_data["funding_cost_pct"], "{:.2%}"))
-        c2.metric("Direct Cost (% p.a.)", fmt(ue_data["direct_cost_pct"], "{:.2%}"))
-        c3.metric(
-            "Cost of Funding over Life", fmt(ue_data["cost_of_funding_over_life_pct"], "{:.2%}")
-        )
-        c4.metric("Net UE Margin", fmt(ue_data["net_margin"]))
+        c1.metric("Cost of Finance (% p.a.)", fmt(ue_data["cost_of_finance_pct"], "{:.2%}"))
+        c2.metric("Gross IRR", fmt(ue_data["irr_gross"]))
+        c3.metric("Net UE (Cash Flow)", fmt(ue_data["net_ue_cash_flow"]))
+        c4.metric("Net UE (Product Margin)", fmt(ue_data["net_margin"]))
         curve_chart = curve.dropna(subset=["pct_avg_collection"])
         if not curve_chart.empty:
             st.altair_chart(
@@ -4020,7 +4113,7 @@ else:
             st.metric("Defaulted last 12m", fmt(ltv_data["n_defaulted_last_12m"], "{:.0f}"))
             st.metric("% recovered", fmt(ltv_data["pct_recovered"]))
             st.metric("Recovery Rate (12m)", fmt(ltv_data["pct_recovered_last_12m"]))
-            st.metric("Recoverability (95th %ile)", fmt(ltv_data["recoverability_pctile_95"]))
+            st.metric("Loss (95th %ile cohort)", fmt(ltv_data["loss_pctile_95"]))
             st.metric("Loss (non-recoverability)", fmt(ltv_data["loss_non_recoverability"]))
         with col2:
             st.markdown("**Cash Flow Analysis (MRR)**")
@@ -4033,15 +4126,20 @@ else:
         st.markdown("---")
         st.subheader("Asset-value LTV waterfall (Guide)")
         w1, w2, w3, w4 = st.columns(4)
-        w1.metric("Recoverability (95th %ile)", fmt(ltv_data["recoverability_pctile_95"]))
+        w1.metric("Expected resale value", fmt(ltv_data["expected_resale_value"]))
         w2.metric("Subscription support", fmt(ltv_data["subscription_support"]))
         w3.metric("FX devaluation used", fmt(ltv_data["fx_deval_used"], "{:.2%}"))
-        w4.metric("Asset LTV (max 95%)", fmt(ltv_data["ltv_asset_value"], "{:.1%}"))
+        w4.metric("Asset LTV", fmt(ltv_data["ltv_asset_value"], "{:.1%}"))
         st.caption(
-            "LTV = min(95%, (recoverability + subscription support) / (1 + FX)). "
-            "Recoverability = 95th %ile of per-asset recovery/value on defaulted assets "
-            "(falls back to the repossession rate when no recovery values are available)."
+            "LTV = resale value / (1 + FX) x (1 + subscription support), no cap. "
+            "Resale value = 1 - max(sector min, (95th %ile cohort loss + adjustment) x 1.7); "
+            "subscription support = min(MRR multiplier, 6) x MRR / asset cost "
+            "(sector min and no MRR with < 12 months of history). FX devaluation = "
+            f"(entered or built up) x (1 - FX discount {fmt(ltv_data.get('fx_discount'), '{:.0%}')}, "
+            f"{ltv_data.get('fx_discount_source')})."
         )
+        if ltv_data.get("roll_risk_note"):
+            st.info(ltv_data["roll_risk_note"])
 
     with tabs[6]:
         st.subheader("TS Covenants")
@@ -4062,7 +4160,7 @@ else:
         st.metric(
             "Recovery Rate (observed)",
             fmt(ts["recovery_rate_observed"]),
-            help="Contracts repossessed/insured (proxy: redeployed) over contracts defaulted in the "
+            help="Contracts repossessed/insured or re-leased over contracts defaulted in the "
             "last 12 months (>= 3 months prior).",
         )
         st.markdown("**Asset-level Covenants**")

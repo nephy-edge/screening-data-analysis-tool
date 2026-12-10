@@ -10,10 +10,9 @@ import { DataInputScreen } from './screens/DataInputScreen';
 import { ColumnMappingScreen } from './screens/ColumnMappingScreen';
 import { GeneralInputsScreen } from './screens/GeneralInputsScreen';
 import { AnalysisSession } from './screens/AnalysisSession';
-import { JsonUploadScreen } from './screens/JsonUploadScreen';
 import type { ModelKey } from './state/types';
 
-type Step = 'input' | 'mapping' | 'inputs' | 'analysis' | 'jsonUpload';
+type Step = 'input' | 'mapping' | 'inputs' | 'analysis';
 
 const MODEL_LABELS: Record<ModelKey, string> = {
   lending: 'Lending',
@@ -35,11 +34,11 @@ function modelTitle(model: ModelKey, step: Step): { title: string; sub: string }
     };
   }
   if (step === 'mapping')
-    return { title: 'Map your columns to the Data Input template', sub: `Assign each raw ${base} source column to its template field.` };
+    return model === 'lending'
+      ? { title: 'Map your columns and set the inputs', sub: `Assign each raw ${base} source column to its template field, then set the inputs and run.` }
+      : { title: 'Map your columns to the Data Input template', sub: `Assign each raw ${base} source column to its template field.` };
   if (step === 'inputs')
     return { title: 'General Inputs', sub: `Set the conventions the ${base} analysis engine uses.` };
-  if (step === 'jsonUpload')
-    return { title: 'Upload analysis JSON', sub: 'View a pre-computed analysis result without re-running the engine.' };
   return {
     title: `${base} analysis results`,
     sub:
@@ -80,7 +79,8 @@ function Shell() {
 
   const advance = () => {
     if (step === 'input') setStep('mapping');
-    else if (step === 'mapping') setStep('inputs');
+    // Lending's inputs sit on the mapping page, which runs the analysis itself.
+    else if (step === 'mapping') setStep(state.modelKey === 'lending' ? 'analysis' : 'inputs');
     else setStep('analysis');
   };
 
@@ -124,7 +124,6 @@ function Shell() {
         {step === 'input' && (
           <DataInputScreen
             onNext={advance}
-            onJsonUpload={() => setStep('jsonUpload')}
             onResumed={(hasCachedResult) => setStep(hasCachedResult ? 'analysis' : 'mapping')}
           />
         )}
@@ -133,7 +132,6 @@ function Shell() {
         {step === 'analysis' && (
           <AnalysisSession onNewSession={newSession} onEditMapping={() => setStep('mapping')} />
         )}
-        {step === 'jsonUpload' && <JsonUploadScreen onBack={() => setStep('input')} />}
       </div>
     </div>
   );

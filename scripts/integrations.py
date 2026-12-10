@@ -229,6 +229,19 @@ def _redshift_list_tables(schema: str, database: str = "MAESTRO_SRC") -> list[st
 
 
 @st.cache_data(ttl=300, show_spinner=False)
+def _redshift_list_all_tables(database: str = "MAESTRO_SRC") -> list[list[str]]:
+    """List every [schema, table] in `database` in one INFORMATION_SCHEMA
+    query - the source for the web app's single table picker, so the user
+    picks a table by name without choosing a database/schema first."""
+    payload = _redshift_query(
+        f"SELECT table_schema, table_name FROM {database}.INFORMATION_SCHEMA.TABLES "
+        f"WHERE table_schema <> 'INFORMATION_SCHEMA' ORDER BY table_name, table_schema",
+        10000,
+    )
+    return [[row[0], row[1]] for row in payload["rows"]]
+
+
+@st.cache_data(ttl=300, show_spinner=False)
 def _redshift_list_columns(schema: str, table: str, database: str = "MAESTRO_SRC") -> list[str]:
     """List every column in `database.schema.table` via INFORMATION_SCHEMA.
     COLUMNS - grounds the natural-language filter suggestion (_suggest_

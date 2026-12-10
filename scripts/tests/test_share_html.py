@@ -31,6 +31,7 @@ def _lending_rows():
         rows.append(
             {
                 "Loan ID": f"L{i}",
+                "Currency": "USD",
                 "Disbursement Date": f"2024-0{month}-01",
                 "Expected Completion Date": f"2024-0{month + 3}-01",
                 "Principal Value": 1000.0,

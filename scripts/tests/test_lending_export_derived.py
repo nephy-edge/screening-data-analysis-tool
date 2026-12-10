@@ -18,6 +18,7 @@ TAPE = (
 )
 MAPPING = {
     "Loan ID": "id",
+    "Currency": "typed:USD",
     "Disbursement Date": "disb",
     "Expected Completion Date": "end",
     "Principal Value": "princ",

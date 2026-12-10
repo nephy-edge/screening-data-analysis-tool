@@ -10,6 +10,7 @@ import {
   type StatusValuesResponse,
 } from '../api/engine';
 import type { ModelKey, RevolvingCovenant, RevolvingGeneralInputs, RevolvingScenario } from '../state/types';
+import { RentalCohortInputsScreen } from './RentalCohortTabs';
 
 interface Props {
   onNext: () => void;
@@ -390,6 +391,70 @@ function RevolvingInputsSection() {
   );
 }
 
+/** Lending inputs, shown under the column mapping (one page for Lending):
+ * FX conversion basis, then extraction date / maturity window / min loans. */
+export function LendingInputsSection() {
+  const { state, dispatch } = useAppStore();
+  const gi = state.generalInputs;
+  const today = new Date().toISOString().slice(0, 10);
+  return (
+    <>
+      <h2 className="sd-h2">Currency conversion</h2>
+      <div className="sd-field" style={{ maxWidth: 360 }}>
+        <span>Convert to US dollars at</span>
+        <Select
+          value={gi.fxBasis ?? 'as_of'}
+          onChange={(e) => dispatch({ type: 'setGeneralInputs', inputs: { fxBasis: e.target.value as 'as_of' | 'row' } })}
+        >
+          <option value="as_of">The extraction date (one rate per currency)</option>
+          <option value="row">Each loan’s disbursement date</option>
+        </Select>
+        <span className="sd-muted">
+          Each loan’s currency comes from the Currency field above. Rates are Lendable’s daily FX history in
+          Snowflake.
+        </span>
+      </div>
+
+      <h2 className="sd-h2">General inputs</h2>
+      <Card className="sd-grid sd-grid--3">
+        <div className="sd-field">
+          <span>Extraction date</span>
+          <Input
+            type="date"
+            value={gi.extractionDate}
+            onChange={(e) => dispatch({ type: 'setGeneralInputs', inputs: { extractionDate: e.target.value } })}
+          />
+          <span className="sd-muted">Set to the tape’s latest disbursement date; change it if the cut-off differs.</span>
+        </div>
+        <div className="sd-field">
+          <span>Days after term (maturity window)</span>
+          <Input
+            type="number"
+            value={gi.daysAfterTerm}
+            onChange={(e) => dispatch({ type: 'setGeneralInputs', inputs: { daysAfterTerm: Number(e.target.value) } })}
+          />
+        </div>
+        <div className="sd-field">
+          <span>Min loans per cohort</span>
+          <Input
+            type="number"
+            value={gi.minLoansPerCohort}
+            onChange={(e) =>
+              dispatch({ type: 'setGeneralInputs', inputs: { minLoansPerCohort: Number(e.target.value) } })
+            }
+          />
+        </div>
+      </Card>
+      {gi.extractionDate === today ? (
+        <Alert tone="warning">
+          Extraction date is today. Set it to the tape’s cut-off date, or loans look later than they are and
+          losses are overstated.
+        </Alert>
+      ) : null}
+    </>
+  );
+}
+
 export function GeneralInputsScreen({ onNext, modelKey }: Props) {
   const { state, dispatch, analyse } = useAppStore();
   const gi = state.generalInputs;
@@ -402,6 +467,8 @@ export function GeneralInputsScreen({ onNext, modelKey }: Props) {
     : [];
 
   const revolvingInvalid = isRevolving && gi.revolving?.scenarios ? revolvingInvalidCount(gi.revolving) : 0;
+
+  if (isRental && state.rentalFormat === 'cohort') return <RentalCohortInputsScreen onNext={onNext} />;
 
   const run = async () => {
     // Stay here on failure - the error Alert below shows why.
@@ -420,30 +487,34 @@ export function GeneralInputsScreen({ onNext, modelKey }: Props) {
 
       {isRevolving ? (
         <RevolvingInputsSection />
+      ) : !isRental ? (
+        <LendingInputsSection />
       ) : (
         <>
           <h2 className="sd-h2">Currency</h2>
-          <div className="sd-field" style={{ maxWidth: 280 }}>
-            <span>Portfolio currency</span>
-            <Select
-              value={gi.currency}
-              onChange={(e) => dispatch({ type: 'setGeneralInputs', inputs: { currency: e.target.value } })}
-            >
-              {CURRENCY_CODES.map((code) => (
-                <option key={code} value={code}>
-                  {code} — {CURRENCY_NAMES[code]}
-                </option>
-              ))}
-            </Select>
-            <span className="sd-muted">
-              Select the tape’s local currency - amounts are converted to US dollars for the analysis.
-            </span>
-          </div>
+          {isRental ? (
+            <div className="sd-field" style={{ maxWidth: 280 }}>
+              <span>Portfolio currency</span>
+              <Select
+                value={gi.currency}
+                onChange={(e) => dispatch({ type: 'setGeneralInputs', inputs: { currency: e.target.value } })}
+              >
+                {CURRENCY_CODES.map((code) => (
+                  <option key={code} value={code}>
+                    {code} — {CURRENCY_NAMES[code]}
+                  </option>
+                ))}
+              </Select>
+              <span className="sd-muted">
+                Select the tape’s local currency - amounts are converted to US dollars for the analysis.
+              </span>
+            </div>
+          ) : null}
 
           <h2 className="sd-h2">General inputs</h2>
           <Card className="sd-grid sd-grid--2">
             <div className="sd-field">
-              <span>Extraction date</span>
+              <span>Extraction date{isRental ? ' (blank = latest start date in the tape)' : ''}</span>
               <Input
                 type="date"
                 value={gi.extractionDate}
@@ -477,46 +548,7 @@ export function GeneralInputsScreen({ onNext, modelKey }: Props) {
                   <Input type="number" defaultValue={3} disabled />
                 </div>
               </>
-            ) : (
-              <>
-                <div className="sd-field">
-                  <span>Days after term (maturity window)</span>
-                  <Input
-                    type="number"
-                    value={gi.daysAfterTerm}
-                    onChange={(e) =>
-                      dispatch({ type: 'setGeneralInputs', inputs: { daysAfterTerm: Number(e.target.value) } })
-                    }
-                  />
-                </div>
-                <div className="sd-field">
-                  <span>Min loans per cohort</span>
-                  <Input
-                    type="number"
-                    value={gi.minLoansPerCohort}
-                    onChange={(e) =>
-                      dispatch({ type: 'setGeneralInputs', inputs: { minLoansPerCohort: Number(e.target.value) } })
-                    }
-                  />
-                </div>
-                <div className="sd-field">
-                  <span>LTV cohort from (optional)</span>
-                  <Input
-                    type="month"
-                    value={gi.ltvCohortFrom ?? ''}
-                    onChange={(e) => dispatch({ type: 'setGeneralInputs', inputs: { ltvCohortFrom: e.target.value } })}
-                  />
-                </div>
-                <div className="sd-field">
-                  <span>LTV cohort to (optional)</span>
-                  <Input
-                    type="month"
-                    value={gi.ltvCohortTo ?? ''}
-                    onChange={(e) => dispatch({ type: 'setGeneralInputs', inputs: { ltvCohortTo: e.target.value } })}
-                  />
-                </div>
-              </>
-            )}
+            ) : null}
           </Card>
         </>
       )}

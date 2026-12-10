@@ -86,7 +86,9 @@ def test_login_hands_cognito_the_registered_callback(client, fake):
 
 def test_callback_issues_the_session_the_data_routes_trust(client, fake, monkeypatch):
     seen = []
-    monkeypatch.setattr(m.s3_store, "list_profiles", lambda ident: seen.append(ident) or [])
+    monkeypatch.setattr(
+        m.s3_store, "list_profiles", lambda ident, strict=False: seen.append(ident) or []
+    )
     m._PROFILES_CACHE.clear()
 
     r = _sign_in(client, "/?share=tok123")

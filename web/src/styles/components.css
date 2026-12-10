@@ -198,7 +198,7 @@
 
 /* ── Layout container ── */
 .sd-main {
-  max-width: 1400px;
+  max-width: 2000px;
   margin: 0 auto;
   padding: 0 30px 4rem;
 }
@@ -330,6 +330,10 @@
   border: 1px solid var(--border);
   border-radius: var(--radius);
   padding: var(--card-pad);
+  /* Lets the value size itself to the box (cqi below); min-width lets grid
+     cells shrink instead of the number pushing out of the card. */
+  container-type: inline-size;
+  min-width: 0;
 }
 .sd-metric__label {
   font-size: 0.58rem;
@@ -345,6 +349,14 @@
   line-height: 1.2;
   letter-spacing: -0.02em;
   font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+/* Long values (Metric adds this past 9 characters) shrink with the card
+   width; wrap rather than overflow if still too long. When one value in a
+   row is long, the whole row uses the same size so the cards stay uniform. */
+.sd-metric__value--long,
+.sd-grid:has(.sd-metric__value--long) .sd-metric__value {
+  font-size: clamp(0.95rem, 10.5cqi, 1.6rem);
 }
 .sd-metric__hint {
   font-size: 0.74rem;
@@ -475,6 +487,9 @@
 .sd-grid--2 {
   grid-template-columns: 1fr 1fr;
 }
+.sd-grid--3 {
+  grid-template-columns: 1fr 1fr 1fr;
+}
 .sd-actions {
   display: flex;
   align-items: center;
@@ -592,8 +607,42 @@
   margin-top: 0;
 }
 
+/* ── Results: Filters panel beside the tabs; above them on narrow screens ── */
+.sd-results {
+  display: flex;
+  gap: 20px;
+  align-items: flex-start;
+}
+.sd-results__main {
+  flex: 1;
+  min-width: 0;
+}
+.sd-filter-panel {
+  flex: 0 0 230px;
+  position: sticky;
+  top: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px;
+  border: 1px solid #e5e7eb;
+  border-radius: 8px;
+  background: #fff;
+}
+@media (max-width: 1000px) {
+  .sd-results {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .sd-filter-panel {
+    position: static;
+    flex-basis: auto;
+  }
+}
+
 @media (max-width: 768px) {
-  .sd-grid--2 {
+  .sd-grid--2,
+  .sd-grid--3 {
     grid-template-columns: 1fr;
   }
   .sd-masthead,
@@ -602,4 +651,47 @@
     padding-left: 16px;
     padding-right: 16px;
   }
+}
+
+/* Lending FX banner: heading line + one chip per currency. */
+.sd-fx {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 16px;
+  margin-bottom: 12px;
+  background: var(--panel-tint);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--brand);
+  border-radius: var(--radius);
+}
+.sd-fx__head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.sd-fx__chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.sd-fx__chip {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 4px 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-variant-numeric: tabular-nums;
+}
+.sd-fx__code {
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+}
+.sd-fx__rate {
+  font-weight: 600;
 }

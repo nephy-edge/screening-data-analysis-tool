@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
-import { useAppStore } from '../state/AppStore';
+import { useAppStore, type RentalFormat } from '../state/AppStore';
+import { TriangleUpload } from '../components/TriangleUpload';
 import { Button, Alert, Input, Select, Table, type TableColumn } from '../components/ui';
 import {
   extractContextDocs,
   getRedshiftTableStatus,
   startRedshiftTableFetch,
-  suggestRedshiftFilter,
+  listRedshiftColumns,
   getAuthConfig,
   getGoogleLoginUrl,
   getRedshiftConfig,
@@ -13,8 +14,7 @@ import {
   importGdriveFile,
   importGdriveLink,
   listProfiles,
-  listRedshiftSchemas,
-  listRedshiftTables,
+  listRedshiftAllTables,
   mergeIngest,
   selectIngestSheet,
   type GDriveFile,
@@ -27,41 +27,32 @@ import { DriveBrowser } from '../components/DriveBrowser';
 interface IngestProps {
   onNext: () => void;
   modelKey: ModelKey;
-  /** Navigates to the standalone JSON-upload view (a pre-computed analysis
-   * result, e.g. from the Snowflake pipeline) instead of the normal
-   * ingest/mapping/inputs flow this screen otherwise drives. */
-  onJsonUpload: () => void;
   /** Called after resuming a saved run - jumps straight to the results
    * screen when that run had a cached analysis result attached (see
    * resumeProfile), otherwise behaves like onNext (goes to mapping). */
   onResumed: (hasCachedResult: boolean) => void;
 }
 
-type SourceKind = 'file' | 'link' | 'drive' | 'resume' | 'redshift' | 'json';
+type SourceKind = 'file' | 'link' | 'drive' | 'resume' | 'redshift';
 
-// The warehouse API itself has no row cap; this is just the number sent when
-// "Fetch all rows" is checked, since the request still needs a limit value.
+// The warehouse API itself has no row cap; every fetch takes all rows that
+// match the period filter, but the request still needs a limit value.
 const REDSHIFT_ALL_ROWS_LIMIT = 1_000_000_000;
 // A "fetch all rows" job can legitimately run for minutes; past this, stop polling.
 const REDSHIFT_POLL_TIMEOUT_MS = 30 * 60_000;
 
-// The warehouse's approved databases. MAESTRO_SRC used to be hardcoded in
-// this screen, which made everything outside it unreachable from the UI -
-// including the flattened loan-tape views, which live in MAESTRO_DEV_ANA.
-// A fixed list rather than a lookup: the allowlist is server-side
-// (scripts/warehouse.py ALLOWED_SCHEMAS) and nothing enumerates databases.
-// One the role cannot reach simply lists no schemas.
-const REDSHIFT_DATABASES = [
-  'MAESTRO_SRC',
-  'MAESTRO_DEV_ANA',
-  'MAESTRO_UAT_ANA',
-  'MAESTRO_PRD_ANA',
-  'MAESTRO_DEV_MRT',
-  'MAESTRO_UAT_MRT',
-  'MAESTRO_PRD_MRT',
-];
+// Databases searched for the single table picker - the user picks a table
+// by name and never sees these. UAT/PRD and the _MRT (mart) databases are
+// left out. A database the role cannot reach just contributes no tables.
+const REDSHIFT_DATABASES = ['MAESTRO_SRC', 'MAESTRO_DEV_ANA'];
 
-export function DataInputScreen({ onNext, onJsonUpload, onResumed }: Omit<IngestProps, 'modelKey'>) {
+interface RedshiftTableOption {
+  database: string;
+  schema: string;
+  table: string;
+}
+
+export function DataInputScreen({ onNext, onResumed }: Omit<IngestProps, 'modelKey'>) {
   const { state, dispatch, resumeProfile } = useAppStore();
   const inputRef = useRef<HTMLInputElement>(null);
   // Lets the warehouse poll stop when the user navigates away, instead of
@@ -87,27 +78,29 @@ export function DataInputScreen({ onNext, onJsonUpload, onResumed }: Omit<Ingest
   const [driveBusy, setDriveBusy] = useState(false);
   const [googleEnabled, setGoogleEnabled] = useState(false);
   const [source, setSource] = useState<SourceKind>('file');
+  // Rental & Subscription data shape. Per asset and aggregate monthly are
+  // placeholders until their loaders exist.
+  const rentalFormat = state.rentalFormat;
+  const formatBuilt =
+    state.modelKey !== 'rental' || rentalFormat === 'contract' || rentalFormat === 'cohort';
+  // Cohort data can arrive as one long file or as triangles (one per measure).
+  const [cohortLayout, setCohortLayout] = useState<'long' | 'triangles'>('long');
+  const triangles = state.modelKey === 'rental' && rentalFormat === 'cohort' && cohortLayout === 'triangles';
   const [redshiftAvailable, setRedshiftAvailable] = useState(false);
-  const [redshiftLimit, setRedshiftLimit] = useState(100_000);
-  const [redshiftAllRows, setRedshiftAllRows] = useState(false);
-  // Filter - matters most once a table has more real rows than the fetch
-  // cap, so "fetch all rows" lands on a chosen slice (a date range, a
-  // status) instead of whatever rows Snowflake scans first. A plain-English
-  // description is AI-translated into the actual SQL WHERE condition, shown
-  // here so it can be reviewed/edited before the fetch ever runs.
-  const [redshiftFilterRequest, setRedshiftFilterRequest] = useState('');
-  const [redshiftFilterBusy, setRedshiftFilterBusy] = useState(false);
-  const [redshiftWhere, setRedshiftWhere] = useState('');
+  // Optional period filter on a user-picked date column; with no dates set
+  // the whole table is fetched.
+  const [redshiftColumns, setRedshiftColumns] = useState<string[]>([]);
+  const [redshiftDateColumn, setRedshiftDateColumn] = useState('');
+  const [redshiftFrom, setRedshiftFrom] = useState('');
+  const [redshiftTo, setRedshiftTo] = useState('');
   const [redshiftBusy, setRedshiftBusy] = useState(false);
   const [redshiftProgress, setRedshiftProgress] = useState<{ done: number; total: number } | null>(null);
   const [redshiftError, setRedshiftError] = useState<string | null>(null);
-  const [redshiftDatabase, setRedshiftDatabase] = useState('MAESTRO_SRC');
-  const [redshiftSchemas, setRedshiftSchemas] = useState<string[]>([]);
+  const [redshiftDatabase, setRedshiftDatabase] = useState('');
   const [redshiftSchema, setRedshiftSchema] = useState('');
-  const [redshiftSchemasBusy, setRedshiftSchemasBusy] = useState(false);
-  const [redshiftTables, setRedshiftTables] = useState<string[]>([]);
   const [redshiftTable, setRedshiftTable] = useState('');
-  const [redshiftTablesBusy, setRedshiftTablesBusy] = useState(false);
+  const [redshiftOptions, setRedshiftOptions] = useState<RedshiftTableOption[]>([]);
+  const [redshiftOptionsBusy, setRedshiftOptionsBusy] = useState(false);
   const docsInputRef = useRef<HTMLInputElement>(null);
   const [docsBusy, setDocsBusy] = useState(false);
   const [docsError, setDocsError] = useState<string | null>(null);
@@ -156,32 +149,42 @@ export function DataInputScreen({ onNext, onJsonUpload, onResumed }: Omit<Ingest
 
   useEffect(() => {
     if (source !== 'redshift' || !redshiftAvailable) return;
-    // Re-runs whenever the database changes, and clears the schema/table
-    // below it - leaving a stale schema selected would build a query against
-    // a database that has no such schema.
-    setRedshiftSchemas([]);
-    setRedshiftSchema('');
-    setRedshiftTable('');
-    setRedshiftSchemasBusy(true);
-    listRedshiftSchemas(redshiftDatabase)
-      .then(setRedshiftSchemas)
-      .catch((err) => setRedshiftError(err instanceof Error ? err.message : 'Could not list schemas.'))
-      .finally(() => setRedshiftSchemasBusy(false));
-  }, [source, redshiftAvailable, redshiftDatabase]);
+    // One flat list of every table across the searched databases. A database
+    // the role can't reach is skipped rather than failing the whole list.
+    setRedshiftOptionsBusy(true);
+    Promise.allSettled(
+      REDSHIFT_DATABASES.map((database) =>
+        listRedshiftAllTables(database).then((rows) =>
+          rows.map(([schema, table]) => ({ database, schema, table })),
+        ),
+      ),
+    )
+      .then((results) => {
+        const options = results
+          .flatMap((r) => (r.status === 'fulfilled' ? r.value : []))
+          .sort((a, b) => a.table.localeCompare(b.table));
+        setRedshiftOptions(options);
+        if (options.length === 0 && results.some((r) => r.status === 'rejected')) {
+          setRedshiftError('Could not list tables from the warehouse.');
+        }
+      })
+      .finally(() => setRedshiftOptionsBusy(false));
+  }, [source, redshiftAvailable]);
 
   useEffect(() => {
-    if (!redshiftSchema) {
-      setRedshiftTables([]);
-      setRedshiftTable('');
-      return;
-    }
-    setRedshiftTablesBusy(true);
-    setRedshiftTable('');
-    listRedshiftTables(redshiftSchema, redshiftDatabase)
-      .then(setRedshiftTables)
-      .catch((err) => setRedshiftError(err instanceof Error ? err.message : 'Could not list tables.'))
-      .finally(() => setRedshiftTablesBusy(false));
-  }, [redshiftSchema, redshiftDatabase]);
+    setRedshiftColumns([]);
+    setRedshiftDateColumn('');
+    if (!redshiftTable) return;
+    listRedshiftColumns(redshiftDatabase, redshiftSchema, redshiftTable)
+      .then((cols) => {
+        // Date-looking columns first, so the likely pick is at the top.
+        const isDate = (c: string) => /DATE|_AT$|_ON$|MONTH|PERIOD/i.test(c);
+        const sorted = [...cols.filter(isDate), ...cols.filter((c) => !isDate(c))];
+        setRedshiftColumns(sorted);
+        setRedshiftDateColumn(sorted.find(isDate) ?? '');
+      })
+      .catch((err) => setRedshiftError(err instanceof Error ? err.message : 'Could not list columns.'));
+  }, [redshiftDatabase, redshiftSchema, redshiftTable]);
 
   const resume = async (sessionId: string) => {
     setBusy(true);
@@ -354,32 +357,6 @@ export function DataInputScreen({ onNext, onJsonUpload, onResumed }: Omit<Ingest
     }
   };
 
-  // AI-translates the plain-English filter description into a SQL WHERE
-  // condition, populating (never auto-running) redshiftWhere so it's always
-  // reviewed/edited before a fetch actually uses it.
-  const suggestFilter = async () => {
-    if (!redshiftSchema || !redshiftTable || !redshiftFilterRequest.trim()) return;
-    setRedshiftFilterBusy(true);
-    setRedshiftError(null);
-    try {
-      const { where } = await suggestRedshiftFilter({
-        schema: redshiftSchema,
-        table: redshiftTable,
-        database: redshiftDatabase,
-        request: redshiftFilterRequest.trim(),
-      });
-      if (where) {
-        setRedshiftWhere(where);
-      } else {
-        setRedshiftError("Couldn't translate that into a filter - try rephrasing, or type the SQL condition directly below.");
-      }
-    } catch (err) {
-      setRedshiftError(err instanceof Error ? err.message : "Couldn't suggest a filter.");
-    } finally {
-      setRedshiftFilterBusy(false);
-    }
-  };
-
   // "From Snowflake" source: fetch any table under the warehouse's schema
   // allowlist straight from the warehouse via the Redshift Query API
   // (app.py's identical data source) - server-side, registers as a normal
@@ -389,14 +366,22 @@ export function DataInputScreen({ onNext, onJsonUpload, onResumed }: Omit<Ingest
     setRedshiftBusy(true);
     setRedshiftError(null);
     setRedshiftProgress({ done: 0, total: 1 });
-    const limit = redshiftAllRows ? REDSHIFT_ALL_ROWS_LIMIT : redshiftLimit;
+    // Column names come from INFORMATION_SCHEMA and dates from <input
+    // type="date"> (always YYYY-MM-DD), so the condition is built safely here.
+    const col = `"${redshiftDateColumn}"::DATE`;
+    const where =
+      redshiftDateColumn && (redshiftFrom || redshiftTo)
+        ? [redshiftFrom && `${col} >= '${redshiftFrom}'`, redshiftTo && `${col} <= '${redshiftTo}'`]
+            .filter(Boolean)
+            .join(' AND ')
+        : '';
     try {
       const { jobId } = await startRedshiftTableFetch({
         schema: redshiftSchema,
         table: redshiftTable,
         database: redshiftDatabase,
-        limit,
-        where: redshiftWhere,
+        limit: REDSHIFT_ALL_ROWS_LIMIT,
+        where,
       });
       // Poll for real progress (partitions fetched so far) instead of one
       // blocking request - a big "fetch all rows" table can take minutes to
@@ -454,6 +439,8 @@ export function DataInputScreen({ onNext, onJsonUpload, onResumed }: Omit<Ingest
       documents: state.contextDocuments.filter((d) => d.name !== name),
     });
 
+  const schemaTables = redshiftOptions.filter((o) => o.schema === redshiftSchema);
+
   const previewCols: TableColumn<string[]>[] = (state.file?.columns ?? []).map((c) => ({
     key: c,
     header: c,
@@ -467,24 +454,36 @@ export function DataInputScreen({ onNext, onJsonUpload, onResumed }: Omit<Ingest
         <>
           <h2 className="sd-h2">Data source</h2>
 
+          {state.modelKey === 'rental' && (
+            <div className="sd-field" style={{ maxWidth: 320 }}>
+              <span>Data format</span>
+              <Select
+                aria-label="Data format"
+                value={rentalFormat}
+                onChange={(e) =>
+                  dispatch({ type: 'setRentalFormat', format: e.target.value as RentalFormat })
+                }
+              >
+                <option value="contract">Per contract data</option>
+                <option value="asset">Per asset data</option>
+                <option value="monthly">Aggregate monthly data</option>
+                <option value="cohort">Aggregate cohort / monthly data</option>
+              </Select>
+            </div>
+          )}
+
+          {!formatBuilt ? (
+            <Alert tone="info">
+              This data format isn't supported yet. Choose Per contract data to upload a tape.
+            </Alert>
+          ) : (
+          <>
           <div className="sd-field" style={{ maxWidth: 320 }}>
             <span>Where is the data?</span>
             <Select
               aria-label="Where is the data?"
               value={source}
-              onChange={(e) => {
-                const next = e.target.value as SourceKind;
-                // "Pre-computed analysis (JSON)" is a navigation shortcut, not
-                // a real ingest source this screen handles itself - jump
-                // straight to JsonUploadScreen instead of setting `source`
-                // (which would otherwise render a matching content block
-                // below, same as every other option does).
-                if (next === 'json') {
-                  onJsonUpload();
-                  return;
-                }
-                setSource(next);
-              }}
+              onChange={(e) => setSource(e.target.value as SourceKind)}
             >
               <option value="file">Upload a file (Excel/CSV)</option>
               <option value="link">Google Sheets / Drive link</option>
@@ -493,13 +492,28 @@ export function DataInputScreen({ onNext, onJsonUpload, onResumed }: Omit<Ingest
               <option value="redshift" disabled={!redshiftAvailable}>
                 From Snowflake {redshiftAvailable ? '' : '— not configured on this server'}
               </option>
-              <option value="json">Pre-computed analysis (JSON)</option>
             </Select>
           </div>
 
           {error ? <Alert tone="error">{error}</Alert> : null}
 
-          {source === 'file' && (
+          {source === 'file' && state.modelKey === 'rental' && rentalFormat === 'cohort' && (
+            <div className="sd-field" style={{ maxWidth: 420 }}>
+              <span>File layout</span>
+              <Select
+                aria-label="File layout"
+                value={cohortLayout}
+                onChange={(e) => setCohortLayout(e.target.value as 'long' | 'triangles')}
+              >
+                <option value="long">One row per cohort × report month</option>
+                <option value="triangles">Cohort triangles (one file per measure, M0, M1, …)</option>
+              </Select>
+            </div>
+          )}
+
+          {source === 'file' && triangles && <TriangleUpload onLoaded={applyParsed} />}
+
+          {source === 'file' && !triangles && (
             <div
               className={`sd-dropzone${dragOver ? ' sd-dropzone--over' : ''}`}
               onDragOver={(e) => {
@@ -521,7 +535,11 @@ export function DataInputScreen({ onNext, onJsonUpload, onResumed }: Omit<Ingest
                 onChange={(e) => e.target.files && onDrop(e.target.files)}
               />
               <div className="sd-dropzone__icon" aria-hidden />
-              <p>Drag &amp; drop an Excel or CSV loan/lease tape, or</p>
+              <p>
+                {state.modelKey === 'rental' && rentalFormat === 'cohort'
+                  ? 'Drag & drop an Excel or CSV with one row per cohort month × report month, or'
+                  : 'Drag & drop an Excel or CSV loan/lease tape, or'}
+              </p>
               <Button variant="secondary" onClick={() => inputRef.current?.click()} disabled={busy}>
                 {busy ? 'Reading file…' : 'Browse files'}
               </Button>
@@ -604,113 +622,96 @@ export function DataInputScreen({ onNext, onJsonUpload, onResumed }: Omit<Ingest
           {source === 'redshift' && (
             <div className="sd-field" style={{ maxWidth: 480 }}>
               {redshiftError ? <Alert tone="error">{redshiftError}</Alert> : null}
-              <span>Database</span>
+              <span>Borrower</span>
               <Select
-                aria-label="Database"
-                value={redshiftDatabase}
-                onChange={(e) => setRedshiftDatabase(e.target.value)}
-              >
-                {REDSHIFT_DATABASES.map((d) => (
-                  <option key={d} value={d}>
-                    {d}
-                  </option>
-                ))}
-              </Select>
-              <span>Schema</span>
-              <Select
-                aria-label="Schema"
-                disabled={redshiftSchemasBusy || redshiftSchemas.length === 0}
+                aria-label="Borrower"
+                disabled={redshiftOptionsBusy || redshiftOptions.length === 0}
                 value={redshiftSchema}
-                onChange={(e) => setRedshiftSchema(e.target.value)}
+                onChange={(e) => {
+                  setRedshiftSchema(e.target.value);
+                  setRedshiftDatabase('');
+                  setRedshiftTable('');
+                }}
               >
                 <option value="">
-                  {redshiftSchemasBusy ? 'Listing schemas…' : redshiftSchemas.length === 0 ? 'No schemas available' : '— choose a schema —'}
+                  {redshiftOptionsBusy
+                    ? 'Listing borrowers…'
+                    : redshiftOptions.length === 0
+                      ? 'No borrowers found'
+                      : '— choose a borrower —'}
                 </option>
-                {redshiftSchemas.map((s) => (
-                  <option key={s} value={s}>
-                    {s}
+                {[...new Set(redshiftOptions.map((o) => o.schema))].sort().map((schema) => (
+                  <option key={schema} value={schema}>
+                    {schema}
                   </option>
                 ))}
               </Select>
-              <span>Table</span>
+
+              {redshiftSchema && (
+                <>
+                  <span>Table</span>
+                  <Select
+                    aria-label="Table"
+                    value={redshiftTable ? `${redshiftDatabase}.${redshiftTable}` : ''}
+                    onChange={(e) => {
+                      const picked = schemaTables.find((o) => `${o.database}.${o.table}` === e.target.value);
+                      setRedshiftDatabase(picked?.database ?? '');
+                      setRedshiftTable(picked?.table ?? '');
+                    }}
+                  >
+                    <option value="">— choose a table —</option>
+                    {schemaTables.map((o) => {
+                      // Only show the database when the same table name exists in both.
+                      const dup = schemaTables.filter((x) => x.table === o.table).length > 1;
+                      const key = `${o.database}.${o.table}`;
+                      return (
+                        <option key={key} value={key}>
+                          {o.table}
+                          {dup ? `  (${o.database.replace('MAESTRO_', '')})` : ''}
+                        </option>
+                      );
+                    })}
+                  </Select>
+                </>
+              )}
+
+              <span>Date column</span>
               <Select
-                aria-label="Table"
-                disabled={!redshiftSchema || redshiftTablesBusy || redshiftTables.length === 0}
-                value={redshiftTable}
-                onChange={(e) => setRedshiftTable(e.target.value)}
+                aria-label="Date column"
+                disabled={redshiftColumns.length === 0}
+                value={redshiftDateColumn}
+                onChange={(e) => setRedshiftDateColumn(e.target.value)}
               >
-                <option value="">
-                  {!redshiftSchema
-                    ? 'Choose a schema first'
-                    : redshiftTablesBusy
-                      ? 'Listing tables…'
-                      : redshiftTables.length === 0
-                        ? 'No tables found'
-                        : '— choose a table —'}
-                </option>
-                {redshiftTables.map((t) => (
-                  <option key={t} value={t}>
-                    {t}
+                <option value="">{redshiftTable ? '— no period filter —' : 'Choose a table first'}</option>
+                {redshiftColumns.map((c) => (
+                  <option key={c} value={c}>
+                    {c}
                   </option>
                 ))}
               </Select>
-              <span className="sd-muted">
-                Reads {redshiftDatabase}.{redshiftSchema || '<schema>'}.{redshiftTable || '<table>'} - any
-                table under the warehouse's approved databases. A database your role cannot reach
-                lists no schemas.
-              </span>
-
-              <span>Filter (optional)</span>
               <div className="sd-actions" style={{ gap: 8 }}>
-                <Input
-                  type="text"
-                  value={redshiftFilterRequest}
-                  placeholder="Describe it in plain English, e.g. active loans from 2024 onwards"
-                  style={{ flex: 1 }}
-                  onChange={(e) => setRedshiftFilterRequest(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') void suggestFilter();
-                  }}
-                />
-                <Button
-                  variant="secondary"
-                  disabled={!redshiftSchema || !redshiftTable || !redshiftFilterRequest.trim() || redshiftFilterBusy}
-                  onClick={() => void suggestFilter()}
-                >
-                  {redshiftFilterBusy ? 'Translating…' : 'Suggest filter'}
-                </Button>
+                <label className="sd-field" style={{ flex: 1 }}>
+                  <span>Period from</span>
+                  <Input
+                    type="date"
+                    disabled={!redshiftDateColumn}
+                    value={redshiftFrom}
+                    onChange={(e) => setRedshiftFrom(e.target.value)}
+                  />
+                </label>
+                <label className="sd-field" style={{ flex: 1 }}>
+                  <span>Period to</span>
+                  <Input
+                    type="date"
+                    disabled={!redshiftDateColumn}
+                    value={redshiftTo}
+                    onChange={(e) => setRedshiftTo(e.target.value)}
+                  />
+                </label>
               </div>
-              <Input
-                type="text"
-                value={redshiftWhere}
-                placeholder="STATUS = 'ACTIVE' AND ORIGINATION_DATE >= '2024-01-01'"
-                onChange={(e) => setRedshiftWhere(e.target.value)}
-              />
               <span className="sd-muted">
-                The SQL WHERE condition that will actually run - "Suggest filter" fills this in from the
-                description above, but check/edit it before fetching. Matters most when you're capping the
-                row count below - without a filter, a partial fetch means whatever rows the warehouse
-                happens to scan first, not a chosen slice.
+                Leave the dates empty to fetch every row. Large tables can take a while.
               </span>
-
-              <span>Max rows to fetch</span>
-              <Input
-                type="number"
-                min={100}
-                step={1000}
-                disabled={redshiftAllRows}
-                value={redshiftLimit}
-                onChange={(e) => setRedshiftLimit(Number(e.target.value) || 100_000)}
-              />
-              <label className="sd-muted" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                <input
-                  type="checkbox"
-                  checked={redshiftAllRows}
-                  onChange={(e) => setRedshiftAllRows(e.target.checked)}
-                />
-                Fetch all rows (no cap - can take a while on very large tables)
-              </label>
-              <span className="sd-muted">Tables can be very large - raise this if you need the full dataset.</span>
               <div className="sd-actions" style={{ marginTop: 4 }}>
                 <Button disabled={!redshiftSchema || !redshiftTable || redshiftBusy} onClick={() => void fetchRedshift()}>
                   {redshiftBusy ? 'Fetching…' : 'Fetch table'}
@@ -731,6 +732,8 @@ export function DataInputScreen({ onNext, onJsonUpload, onResumed }: Omit<Ingest
                 </>
               ) : null}
             </div>
+          )}
+          </>
           )}
         </>
       ) : (

@@ -26,6 +26,9 @@ export interface QualityCheck {
   message: string;
   detail?: Array<Record<string, unknown>>;
   detail_expander?: string;
+  /** excel_swapped_dates: the date column, and whether the fix is applied. */
+  column?: string;
+  fixed?: boolean;
 }
 
 /** One row of the Summary tab's "Cohort Loss Rates" chart: principal
@@ -66,12 +69,27 @@ export interface AnalysisResponse {
   /** The same 95th %ile counting every loan in each cohort, finished or not
    * (the LTV tab's checkbox), and the per-cohort losses behind it. */
   ltvLossAllLoans?: number | null;
+  /** LTV inputs per mapped Country, weighted by principal outstanding; empty
+   * for a one-country book. `ltvCountry` null = no FX history for it;
+   * `fallback` = too little data, portfolio figures used. */
+  ltvByCountry?: LtvCountryInputs[];
   cohortLossesAllLoans?: Array<Record<string, unknown>>;
   /** The "YYYY-MM" range ltvInterest/ltvLoss were computed over (nulls = open end). */
   ltvCohortRange?: { from: string | null; to: string | null };
   /** Set when a non-USD portfolio currency had no live FX rate, so the figures
    * stayed in the original currency - the Summary tab surfaces it. */
   fxWarning: string | null;
+  /** FX rates applied per source currency (local units per 1 USD). */
+  fxRates?: Array<{
+    currency: string;
+    rows: number;
+    dateFrom: string;
+    dateTo: string;
+    rateLow: number;
+    rateHigh: number;
+    rateAvg: number;
+  }>;
+  fxBasis?: string;
   /** UE Model sub-tab inputs (matured-loan aggregates + cost defaults) -
    * the browser derives every dependent figure/IRR from these when the user
    * edits the manual cost / loss-rate assumptions, mirroring app.py's
@@ -134,7 +152,11 @@ async function request<T>(
   });
   if (!res.ok) {
     const detail = (await res.json().catch(() => null)) as AnalysisEngineError | null;
-    throw new Error(detail?.detail ?? `${opts.errorPrefix ?? 'Request'} failed (${res.status})`);
+    const what = opts.errorPrefix ?? 'Request';
+    // Server crashes (5xx) carry a "kind of problem. Technical details: ..."
+    // message - name the step that failed in front of it.
+    if (detail?.detail && res.status >= 500) throw new Error(`${what} failed: ${detail.detail}`);
+    throw new Error(detail?.detail ?? `${what} failed (${res.status})`);
   }
   return (opts.blob ? res.blob() : res.json()) as Promise<T>;
 }
@@ -213,6 +235,17 @@ export function listRedshiftSchemas(database?: string): Promise<string[]> {
 export function listRedshiftTables(schema: string, database?: string): Promise<string[]> {
   const params = new URLSearchParams({ schema, ...(database ? { database } : {}) });
   return get<string[]>(`/redshift/tables?${params.toString()}`);
+}
+
+/** Every [schema, table] in a database, for the single table picker. */
+export function listRedshiftAllTables(database: string): Promise<[string, string][]> {
+  return get<[string, string][]>(`/redshift/all-tables?database=${encodeURIComponent(database)}`);
+}
+
+/** Every column in database.schema.table, for the period filter's date-column dropdown. */
+export function listRedshiftColumns(database: string, schema: string, table: string): Promise<string[]> {
+  const params = new URLSearchParams({ database, schema, table });
+  return get<string[]>(`/redshift/columns?${params.toString()}`);
 }
 
 /** AI-translated filter: a plain-English description -> a SQL WHERE
@@ -347,9 +380,9 @@ export interface LendingAnalyseInput {
     /** Optional "YYYY-MM" cohort range for the LTV Calculator's interest and 95th %ile loss. */
     ltvCohortFrom?: string | null;
     ltvCohortTo?: string | null;
-    /** ISO 4217 code the mapped monetary columns are denominated in; the
-     * backend rescales them to USD when this isn't "USD". */
-    currency: string;
+    /** Date each row converts to USD at (its currency is the mapped Currency
+     * field): the extraction date, or the row's Disbursement Date. */
+    fxBasis?: 'as_of' | 'row';
   };
   exportCharts?: ExportChartSpec[];
   /** Data-Checks "Deduplicate" action: drop to the first row per duplicated
@@ -361,6 +394,8 @@ export interface LendingAnalyseInput {
    * checks, the cohorts table itself), not just what the Cohorts tab shows,
    * since the backend applies it before computing any of them. */
   selectedCohorts?: string[];
+  /** Summary tab filter: {Country|Product: values to keep}; missing = all. */
+  segmentFilter?: Record<string, string[]>;
 }
 
 /** Run the lending LTV / Unit Economics analysis for a mapped dataset.
@@ -406,20 +441,91 @@ export interface RentalResponse {
   ltv: Record<string, unknown>;
   churn: Record<string, unknown>;
   ts: Record<string, unknown>;
+  /** Dropdown lists for the rental LTV inputs; absent on results from older servers. */
+  ltvOptions?: { assetTypes: string[]; countries: string[]; fxRiskRatings: string[]; hedgeTypes: string[] };
   general: Record<string, unknown>;
   assetView: Array<Record<string, unknown>>;
+  /** One row per contract with an asset id, sorted by asset then start. */
+  assetContracts?: Array<Record<string, unknown>>;
   cohortRows: Array<Record<string, unknown>>;
   /** Margin / lease tenor per cohort (UE Overview charts); absent on results from older servers. */
   ueCohortRows?: Array<Record<string, unknown>>;
   /** High-level repayment curve - mob vs % avg collection (the rental UE
    * tab's curve chart + table). */
   curveRows: Array<Record<string, unknown>>;
+  /** Views tab - the Tableau asset-subscription monthly series rebuilt from
+   * the snapshot; absent on results from older servers. */
+  views?: RentalViews;
   checks: QualityCheck[];
   summaryMetrics: Record<string, number | string | null>;
   generalInputs: Record<string, unknown>;
   /** Set when a non-USD portfolio currency had no live FX rate, so the figures
    * stayed in the original currency - the Summary tab surfaces it. */
   fxWarning: string | null;
+}
+
+export interface RentalViewsMonth {
+  report_month: string;
+  new_asset_count_full: number;
+  new_asset_value_full: number;
+  /** What the contracts started in the month have paid to date (Summary chart). */
+  collected_to_date_full: number;
+  monthly_asset_base_full: number;
+  total_current_asset_value_full: number;
+  total_active_assets_full: number;
+  assets_on_active_contract_full: number;
+  asset_utilization_rate_full: number | null;
+  /** Contracts active in the month (SC-template rule, churn's denominator). */
+  active_contracts_sc?: number;
+  contracts_active_month_prior_full: number;
+  contracts_defaulted_in_month_full: number;
+  churn_rate_full: number | null;
+}
+
+export interface RentalViewsRecovery {
+  report_month: string;
+  defaulted_full_3m: number;
+  recovered_full_3m: number;
+  defaulted_full_ever: number;
+  recovered_full_ever: number;
+  recovery_rate_3m_full: number | null;
+  recovery_rate_ever_full: number | null;
+}
+
+export interface RentalViews {
+  months: RentalViewsMonth[];
+  recovery: RentalViewsRecovery[];
+  features: {
+    n_contracts: number;
+    n_new_assets?: number;
+    avg_downpayment?: number;
+    avg_asset_cost?: number | null;
+    downpayment_pct?: number | null;
+    avg_contract_value?: number;
+    avg_monthly_payment?: number;
+  };
+  dslp30: {
+    available: boolean;
+    pct: number | null;
+    value: number | null;
+    total: number | null;
+    n_assets_unknown?: number;
+  };
+  /** Dashboard panels the snapshot tape can't reproduce, with the reason. */
+  unavailable: string[];
+  /** Cohort x report-month panel (rental_analysis.panel); absent on older saved results. */
+  panel?: RentalPanelRow[];
+}
+
+export interface RentalPanelRow {
+  cohort_month: string;
+  report_month: string;
+  active_contracts: number;
+  active_assets: number;
+  ended_contracts: number;
+  written_off_assets: number;
+  active_customers: number | null;
+  amount_collected: number | null;
 }
 
 export interface RentalIngest {
@@ -439,9 +545,31 @@ export interface RentalAnalyseInput {
     usefulLifeYears: number;
     churnStressMultiplier: number;
     fundingCostPct: number;
-    directCostPct: number;
+    facilityFeePct: number;
+    hedgeCostPct: number;
+    upfrontCostPct: number;
+    ongoingCostPct: number;
+    endCostPct: number;
     fxDevalPct: number | null;
-    fxDiscount50pct: boolean;
+    /** FX discount (0-0.5); null = by risk rating (Green/Orange 50%, Red 25%). */
+    fxDiscountPct: number | null;
+    /** 'guide_24m' (useful life capped at 24m) or 'useful_life' (LTV Calculator v3). */
+    fxTenorBasis: string;
+    /** Analyst MRR / asset cost for the subscription margin; null = from tape. */
+    mrrOverCostOverride: number | null;
+    /** Analyst MRR multiplier before the asset-type cap; null = churn 3y multiple. */
+    mrrMultiplierOverride: number | null;
+    /** Analyst asset loss before stress; null = 95th %ile cohort loss. */
+    lossOverride: number | null;
+    /** Cohorts need this many defaulted contracts to feed the 95th %ile LTV loss. */
+    minDefaultsPerCohort: number;
+    assetType: string | null;
+    fxCountry: string | null;
+    fxRiskRating: string;
+    fxHedgeRate: number;
+    fxHedgeType: string;
+    proposedLtv: number | null;
+    depreciationBasis: string;
     debtService180d: number | null;
     /** ISO 4217 code the mapped monetary columns are denominated in; the
      * backend rescales them to USD when this isn't "USD". */
@@ -474,6 +602,24 @@ export interface StatusValuesResponse {
  * table needs all raw statuses, not just the preview rows. */
 export function getStatusValues(ingest: RentalIngest): Promise<StatusValuesResponse> {
   return post<StatusValuesResponse>('/ingest/status-values', { ingest });
+}
+
+export interface CurrencyProfileResponse {
+  /** A source column whose values look like currency codes (only when Currency is unmapped). */
+  suggestedCurrency: string | null;
+  currencies: Array<{ value: string; count: number }>;
+  countries: Array<{ value: string; count: number }>;
+  products: Array<{ value: string; count: number }>;
+  /** Mapped currency values with no FX history (typos like "KSH"). */
+  unknownCurrencies: string[];
+  /** Latest mapped Disbursement Date (YYYY-MM-DD), the default extraction date. */
+  maxDisbursementDate: string | null;
+}
+
+/** Lending mapping screen: detect the currency column and summarise what's
+ * mapped to Currency / Country / Product. */
+export function getCurrencyProfile(ingest: LendingIngest): Promise<CurrencyProfileResponse> {
+  return post<CurrencyProfileResponse>('/ingest/currency-profile', { ingest });
 }
 
 /** Download the real Excel workbook for the current rental analysis (same
@@ -656,6 +802,20 @@ export interface ContextDocument {
   name: string;
   text: string;
   error: string | null;
+  /** File tampering tests run on upload (scripts/tamper_checks.py). */
+  tamperChecks?: TamperCheck[];
+}
+
+/** One document tampering test: Pass / Fail / N/A plus the reason. */
+export interface TamperCheck {
+  Test: string;
+  Result: 'Pass' | 'Fail' | 'N/A';
+  Detail: string;
+}
+
+/** Tampering tests on the dataset file behind an ingest. */
+export function fetchTamperChecks(ingestId: string): Promise<{ name: string; checks: TamperCheck[] }> {
+  return get(`/tamper-checks/${encodeURIComponent(ingestId)}`);
 }
 
 /** Extract readable text from supporting documents (PDF, Excel, Word, text)
@@ -871,6 +1031,19 @@ export interface LtvCalcResult {
   notes: string[];
 }
 
+export interface LtvCountryInputs {
+  country: string;
+  ltvCountry: string | null;
+  loans: number;
+  fallback: boolean;
+  interest: number | null;
+  loss: number | null;
+  lossAllLoans: number | null;
+  termDays: number | null;
+  outstanding: number;
+  weight: number;
+}
+
 export interface LtvCalculatorResponse {
   options: LtvCalcOptions;
   ok: boolean;
@@ -1080,4 +1253,77 @@ export function submitFeedback(body: {
   deal: string;
 }): Promise<{ ok: boolean }> {
   return request('/feedback', { method: 'POST', body, errorPrefix: 'Feedback' });
+}
+
+/** Rental & Subscription, Aggregate cohort / monthly data
+ * (web_api POST /api/analyse/rental-cohort). */
+export interface RentalCohortInputs {
+  assetCost: number;
+  usefulLifeMonths: number;
+  charge: number;
+  chargePeriod: 'day' | 'week' | 'month';
+  deposit: number;
+  collectionsIncludeDeposit: boolean;
+  opexPerActiveAsset: number;
+  variableCostPct: number;
+}
+
+export interface RentalCohortPoint {
+  mob: number;
+  cumCollectedPerAsset: number;
+  collectedToCost: number | null;
+  pctActive: number | null;
+  cumCostsPerAsset: number;
+  cumProfitPerAsset: number;
+  projected: boolean;
+}
+
+export interface RentalCohortResponse {
+  summary: {
+    latestMonth: string;
+    activeAssets: number;
+    totalCollected: number;
+    cohorts: number;
+    lastObservedMob: number;
+    runRatePerAsset: number;
+    monthlyCharge: number;
+    upfrontPerAsset: number;
+    payback: { mob: number; projected: boolean } | null;
+    netPayback: { mob: number; projected: boolean } | null;
+    irr: {
+      gross: { monthly: number; annual: number } | null;
+      net: { monthly: number; annual: number } | null;
+    };
+    hasCosts: boolean;
+    milestones: RentalCohortPoint[];
+    lifetime: RentalCohortPoint | null;
+    snapshot: {
+      originated: number;
+      activeShare: number | null;
+      latestCollected: number;
+      collectedPerActive: number | null;
+      collectedPerActive3m: number | null;
+      attrition12m: number | null;
+      writtenOffShare: number | null;
+    };
+  };
+  monthly: Array<Record<string, number | string | null>>;
+  cohorts: Array<Record<string, number | string | null>>;
+  curve: Array<Record<string, number | boolean | null>>;
+  warnings: string[];
+}
+
+export function runRentalCohortAnalysis(input: {
+  ingest: { ingestId: string; mapping: Record<string, string>; derivedColumns?: DerivedColumn[] };
+  inputs: RentalCohortInputs;
+}): Promise<RentalCohortResponse> {
+  return post<RentalCohortResponse>('/analyse/rental-cohort', input);
+}
+
+/** Convert cohort triangles (one ingested file per measure, columns M0..Mn)
+ * into one long cohort x report month ingest. */
+export function convertCohortTriangles(
+  files: Record<string, string>,
+): Promise<IngestResponse & { notes: string[] }> {
+  return post<IngestResponse & { notes: string[] }>('/rental-cohort/triangles', { files });
 }

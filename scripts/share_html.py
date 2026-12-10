@@ -378,7 +378,38 @@ def _ltv_blocks(ltv_calc: dict | None) -> str:
             "greenLoss",
         )
     }
-    return kv(choices, "Calculator inputs") + kv(ltv_calc.get("result"), "LTV calculator results")
+    out = kv(choices, "Calculator inputs") + kv(ltv_calc.get("result"), "LTV calculator results")
+    by_country = ltv_calc.get("byCountry")
+    if by_country:
+        out = (
+            '<p class="muted">Figures are blended across countries, weighted by principal '
+            "outstanding.</p>" + out + table(_ltv_country_rows(by_country), "LTV by country")
+        )
+    return out
+
+
+def _ltv_country_rows(by_country: list[dict]) -> list[Row]:
+    """Metric-per-row table, one column per country (the React tab's
+    "Show the calculation by country" table)."""
+    keys = [
+        k
+        for c in by_country
+        for k, v in (c.get("result") or {}).items()
+        if isinstance(v, (int, float)) and not isinstance(v, bool)
+    ]
+    keys = list(dict.fromkeys(keys))
+    rows: list[Row] = [
+        {"Metric": "Weight", **{c["country"]: c.get("weight") for c in by_country}},
+        {"Metric": "Loans", **{c["country"]: c.get("loans") for c in by_country}},
+    ]
+    for k in keys:
+        rows.append(
+            {
+                "Metric": _label(k),
+                **{c["country"]: (c.get("result") or {}).get(k) for c in by_country},
+            }
+        )
+    return rows
 
 
 def lending_tabs(r: dict, ltv_calc: dict | None) -> list[tuple[str, str]]:

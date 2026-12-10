@@ -1,14 +1,31 @@
 import { useEffect, useState } from 'react';
 import { useAppStore } from '../state/AppStore';
 import { Button, Alert, HelpTip, Select, Table, type TableColumn } from '../components/ui';
-import { suggestMapping, deriveColumn, fetchFieldAliases, type DerivedColumn } from '../api/engine';
-import { TEMPLATE_FIELDS, RENTAL_TEMPLATE_FIELDS, REVOLVING_TEMPLATE_FIELDS } from '../data/template';
+import {
+  suggestMapping,
+  deriveColumn,
+  fetchFieldAliases,
+  getCurrencyProfile,
+  type CurrencyProfileResponse,
+  type DerivedColumn,
+} from '../api/engine';
+import {
+  TEMPLATE_FIELDS,
+  RENTAL_TEMPLATE_FIELDS,
+  RENTAL_COHORT_FIELDS,
+  REVOLVING_TEMPLATE_FIELDS,
+} from '../data/template';
 import type { ModelKey } from '../state/types';
+import { LendingInputsSection } from './GeneralInputsScreen';
 
 interface MappingProps {
   onNext: () => void;
   modelKey: ModelKey;
 }
+
+// Mapping value for a code typed in for every row (backend TYPED_VALUE_PREFIX).
+const TYPED = 'typed:';
+const TYPED_OPTION = '__typed__';
 
 function norm(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]/g, '');
@@ -71,7 +88,7 @@ function suggestSource(fieldLabel: string, columns: string[], aliases: string[] 
 }
 
 export function ColumnMappingScreen({ onNext, modelKey }: MappingProps) {
-  const { state, dispatch } = useAppStore();
+  const { state, dispatch, analyse } = useAppStore();
   const columns = state.file?.columns ?? [];
   const mapped = state.mappings;
   const [aiRunning, setAiRunning] = useState(false);
@@ -88,7 +105,16 @@ export function ColumnMappingScreen({ onNext, modelKey }: MappingProps) {
 
   const isRental = modelKey === 'rental';
   const isRevolving = modelKey === 'revolving';
-  const fields = isRevolving ? REVOLVING_TEMPLATE_FIELDS : isRental ? RENTAL_TEMPLATE_FIELDS : TEMPLATE_FIELDS;
+  // Aggregate cohort / monthly rental data maps its own fields; AI auto-fill
+  // only knows the per-contract template, so it is hidden for it.
+  const isCohort = isRental && state.rentalFormat === 'cohort';
+  const fields = isRevolving
+    ? REVOLVING_TEMPLATE_FIELDS
+    : isCohort
+      ? RENTAL_COHORT_FIELDS
+      : isRental
+        ? RENTAL_TEMPLATE_FIELDS
+        : TEMPLATE_FIELDS;
 
   // Instant, offline baseline: normalised-name matching against the real
   // file's columns (see suggestSource above). Always applied first so the
@@ -100,7 +126,7 @@ export function ColumnMappingScreen({ onNext, modelKey }: MappingProps) {
       // Revolving source headers are the field keys themselves (e.g. BAL_NEW).
       const src =
         suggestSource(field.label, columns, known[field.key]) ??
-        (isRevolving ? suggestSource(field.key, columns) : undefined);
+        (isRevolving || isCohort ? suggestSource(field.key, columns) : undefined);
       if (src) {
         dispatch({ type: 'setMapping', fieldKey: field.key, sourceColumn: src });
         count += 1;
@@ -159,6 +185,64 @@ export function ColumnMappingScreen({ onNext, modelKey }: MappingProps) {
 
   const setSource = (fieldKey: string, sourceColumn: string) =>
     dispatch({ type: 'setMapping', fieldKey, sourceColumn: sourceColumn || null });
+
+  // Lending: detect a currency column and summarise Currency / Country /
+  // Product values. A typed-in currency isn't sent (nothing to detect).
+  const isLending = !isRental && !isRevolving;
+  const srcOf = (key: string) => mapped.find((m) => m.fieldKey === key)?.sourceColumn ?? '';
+  const currencySrc = srcOf('Currency');
+  const profileMapping: Record<string, string> = {};
+  if (currencySrc && !currencySrc.startsWith(TYPED)) profileMapping.Currency = currencySrc;
+  if (srcOf('Country')) profileMapping.Country = srcOf('Country');
+  if (srcOf('Product')) profileMapping.Product = srcOf('Product');
+  if (srcOf('Disbursement Date')) profileMapping['Disbursement Date'] = srcOf('Disbursement Date');
+  const profileKey = JSON.stringify([currencySrc.startsWith(TYPED) ? TYPED : '', profileMapping]);
+  const [profile, setProfile] = useState<CurrencyProfileResponse | null>(null);
+  const [profileError, setProfileError] = useState<string | null>(null);
+  useEffect(() => {
+    const ingestId = state.file?.ingestId;
+    if (!isLending || !ingestId) return;
+    let live = true;
+    getCurrencyProfile({
+      ingestId,
+      mapping: profileMapping,
+      derivedColumns: derived.length ? derived : undefined,
+    })
+      .then((res) => {
+        if (!live) return;
+        setProfile(res);
+        setProfileError(null);
+        if (res.suggestedCurrency && !currencySrc) setSource('Currency', res.suggestedCurrency);
+        // Extraction date defaults to the tape's latest disbursement date.
+        if (res.maxDisbursementDate)
+          dispatch({ type: 'setGeneralInputs', inputs: { extractionDate: res.maxDisbursementDate } });
+      })
+      .catch((err) => {
+        if (live) setProfileError(err instanceof Error ? err.message : 'Could not read the currency values.');
+      });
+    return () => {
+      live = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isLending, state.file?.ingestId, profileKey, derived]);
+
+  const summarise = (one: string, many: string, values: Array<{ value: string; count: number }>) => {
+    if (values.length === 0) return null;
+    const total = values.reduce((sum, v) => sum + v.count, 0);
+    const parts = values
+      .slice(0, 8)
+      .map((v) => `${v.value} (${Math.round((100 * v.count) / total)}%)`)
+      .join(', ');
+    return (
+      <div>
+        <strong>
+          {values.length} {values.length === 1 ? one : many} found:
+        </strong>{' '}
+        {parts}
+        {values.length > 8 ? ', …' : ''}
+      </div>
+    );
+  };
 
   const askAiDerive = async () => {
     const req = deriveRequest.trim();
@@ -242,20 +326,40 @@ export function ColumnMappingScreen({ onNext, modelKey }: MappingProps) {
     {
       key: 'current',
       header: 'Source column',
-      render: (r) => (
-        <Select
-          value={r.current}
-          onChange={(e) => setSource(r.key, e.target.value)}
-          aria-label={`Map ${r.label}`}
-        >
-          <option value="">— none —</option>
-          {allSources.map((c) => (
-            <option key={c} value={c}>
-              {c}
-            </option>
-          ))}
-        </Select>
-      ),
+      render: (r) => {
+        const canType = isLending && r.key === 'Currency';
+        const typed = canType && r.current.startsWith(TYPED);
+        return (
+          <div>
+            <Select
+              value={typed ? TYPED_OPTION : r.current}
+              onChange={(e) =>
+                setSource(r.key, e.target.value === TYPED_OPTION ? `${TYPED}USD` : e.target.value)
+              }
+              aria-label={`Map ${r.label}`}
+            >
+              <option value="">— none —</option>
+              {canType ? <option value={TYPED_OPTION}>Type one code for the whole tape…</option> : null}
+              {allSources.map((c) => (
+                <option key={c} value={c}>
+                  {c}
+                </option>
+              ))}
+            </Select>
+            {typed ? (
+              <input
+                className="sd-input"
+                style={{ marginTop: 6, maxWidth: 120 }}
+                value={r.current.slice(TYPED.length)}
+                maxLength={3}
+                placeholder="e.g. KES"
+                aria-label="Currency code"
+                onChange={(e) => setSource(r.key, TYPED + e.target.value.toUpperCase())}
+              />
+            ) : null}
+          </div>
+        );
+      },
     },
   ];
 
@@ -267,9 +371,11 @@ export function ColumnMappingScreen({ onNext, modelKey }: MappingProps) {
         column names.
       </Alert>
       <div className="sd-actions" style={{ margin: '12px 0' }}>
-        <Button variant="secondary" onClick={() => void applySuggestions()} disabled={aiRunning}>
-          {aiRunning ? 'Asking AI…' : 'Auto-fill with AI'}
-        </Button>
+        {isCohort ? null : (
+          <Button variant="secondary" onClick={() => void applySuggestions()} disabled={aiRunning}>
+            {aiRunning ? 'Asking AI…' : 'Auto-fill with AI'}
+          </Button>
+        )}
         <span className="sd-muted">
           {mappedCount}/{fields.length} fields mapped
         </span>
@@ -381,14 +487,51 @@ export function ColumnMappingScreen({ onNext, modelKey }: MappingProps) {
       </div>
 
       <Table columns={cols} rows={rows} />
+      {isLending && profile ? (
+        <div style={{ marginTop: 12 }}>
+          {profile.currencies.length > 0 || profile.countries.length > 0 || profile.products.length > 0 ? (
+            <Alert tone="info">
+              {summarise('currency', 'currencies', profile.currencies)}
+              {summarise('country', 'countries', profile.countries)}
+              {summarise('product', 'products', profile.products)}
+            </Alert>
+          ) : null}
+          {profile.unknownCurrencies.length > 0 ? (
+            <Alert tone="warning">
+              Not recognised as currency codes (no FX rates): {profile.unknownCurrencies.join(', ')}. Fix these
+              in the file, or the analysis will stop.
+            </Alert>
+          ) : null}
+        </div>
+      ) : null}
+      {isLending && profileError ? <Alert tone="warning">{profileError}</Alert> : null}
+      {isLending ? <LendingInputsSection /> : null}
       <div className="sd-actions" style={{ marginTop: 16 }}>
         <Button variant="ghost" onClick={() => dispatch({ type: 'setFile', file: null })}>
           ← Back
         </Button>
-        <Button onClick={onNext} disabled={requiredMissing > 0}>
-          Continue to inputs ({requiredMissing} required missing)
-        </Button>
+        {isLending ? (
+          <Button
+            onClick={async () => {
+              // Stay here on failure - the error Alert below shows why.
+              if (await analyse()) onNext();
+            }}
+            loading={state.analysisRunning}
+            disabled={requiredMissing > 0}
+          >
+            {state.analysisRunning
+              ? 'Running analysis…'
+              : requiredMissing > 0
+                ? `Run analysis (${requiredMissing} required missing)`
+                : 'Run analysis →'}
+          </Button>
+        ) : (
+          <Button onClick={onNext} disabled={requiredMissing > 0}>
+            Continue to inputs ({requiredMissing} required missing)
+          </Button>
+        )}
       </div>
+      {isLending && state.analysisError ? <Alert tone="error">{state.analysisError}</Alert> : null}
     </div>
   );
 }

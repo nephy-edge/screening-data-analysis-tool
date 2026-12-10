@@ -1,8 +1,9 @@
 import { useEffect, useState, type ChangeEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { useAppStore, getChartDataSources, type ChartCardSpec } from '../state/AppStore';
-import { Button, Input, Metric, Table, Tabs, Alert, Select, type TableColumn } from '../components/ui';
+import { Button, Input, Metric, Table, Tabs, Alert, Select, HelpTip, type TableColumn } from '../components/ui';
 import { LendingLtvTab, RentalLtvTab, inLtvCohortRange } from './LtvTabs';
+import { RentalViewsTab } from './RentalViewsTab';
 import {
   RevolvingAgeingMix,
   RevolvingEclTable,
@@ -12,6 +13,13 @@ import {
   RevolvingSummaryTab,
   RevolvingUnitEconomicsTab,
 } from './RevolvingTabs';
+import {
+  CohortChecksTab,
+  CohortCohortsTab,
+  CohortSummaryTab,
+  CohortUeTab,
+  CohortViewsTab,
+} from './RentalCohortTabs';
 import {
   ResponsiveContainer,
   ComposedChart,
@@ -30,8 +38,15 @@ import {
   Legend,
   ReferenceLine,
 } from 'recharts';
-import type { DataGrid, EscalateResult, QualityCheck, SummaryChartRow, UeModelAssumptions, WhatIf } from '../api/engine';
-import { escalateVariance, fetchIngestData, submitFeedback } from '../api/engine';
+import type { DataGrid, EscalateResult, QualityCheck, TamperCheck, RentalViewsMonth, SummaryChartRow, UeModelAssumptions, WhatIf } from '../api/engine';
+import { RENTAL_UE_DEFAULTS, type RentalUeInputs } from '../state/types';
+import {
+  escalateVariance,
+  fetchIngestData,
+  fetchTamperChecks,
+  getCurrencyProfile,
+  submitFeedback,
+} from '../api/engine';
 import {
   aggregateChartData,
   allColumns,
@@ -52,39 +67,6 @@ function str(v: unknown): string {
 }
 const pct = (n: number | null, digits = 1) => (n === null ? '—' : `${(n * 100).toFixed(digits)}%`);
 const fnum = (n: number | null) => (n === null ? '—' : n.toLocaleString(undefined, { maximumFractionDigits: 2 }));
-
-function MetricTable({ title, data }: { title: string; data: Record<string, unknown> }) {
-  const entries = Object.entries(data).filter(([, v]) => v !== null && v !== undefined && v !== '');
-  if (entries.length === 0) return null;
-  const cols: TableColumn<[string, unknown]>[] = [
-    // Table's default cell renderer does row[col.key], which only works for
-    // keyed objects - these rows are [string, unknown] tuples (arrays), so
-    // without an explicit render every "Metric" cell fell back to
-    // row['k'] === undefined and rendered blank. Same bug already found and
-    // fixed in JsonUploadScreen.tsx's own copy of this pattern.
-    { key: 'k', header: 'Metric', render: (r) => r[0] },
-    { key: 'v', header: 'Value', align: 'right', render: (r) => (num(r[1]) != null ? fnum(num(r[1])) : str(r[1])) },
-  ];
-  return (
-    <>
-      <h2 className="sd-h2">{title}</h2>
-      <Table columns={cols} rows={entries} />
-    </>
-  );
-}
-
-function KeyValueCards({ data }: { data: Record<string, unknown> }) {
-  const items = Object.entries(data)
-    .filter(([, v]) => v !== null && v !== undefined && v !== '')
-    .map(([k, v]) => [k, num(v) != null ? fnum(num(v)) : str(v)] as [string, string]);
-  return (
-    <div className="sd-grid sd-grid--metrics">
-      {items.map(([k, v]) => (
-        <Metric key={k} label={k} value={v} />
-      ))}
-    </div>
-  );
-}
 
 /** Formatting helpers matching scripts/html_tables.py's `fmt` (percent to 2dp,
  * "n/a" for a missing/NaN value) so a figure reads the same in both apps. */
@@ -251,6 +233,169 @@ function CohortLossRateChart({ rows, avgLoss, pctile95, range }: {
   );
 }
 
+/** One multi-select: a dropdown of checkboxes. Nothing ticked = every value. */
+function MultiSelect({
+  label,
+  options,
+  value,
+  onChange,
+  disabled,
+}: {
+  label: string;
+  options: Array<{ value: string; count: number }>;
+  value: string[];
+  onChange: (next: string[]) => void;
+  disabled?: boolean;
+}) {
+  const toggle = (v: string) =>
+    onChange(value.includes(v) ? value.filter((x) => x !== v) : [...value, v]);
+  return (
+    <div className="sd-field">
+      <span>{label}</span>
+      <details className="sd-input" style={{ cursor: 'pointer', height: 'auto' }}>
+        <summary style={{ whiteSpace: 'normal' }}>{value.length === 0 ? 'All' : value.join(', ')}</summary>
+        <div
+          style={{
+            marginTop: 6,
+            maxHeight: 260,
+            overflowY: 'auto',
+          }}
+        >
+          {options.map((o) => (
+            <label key={o.value} style={{ display: 'flex', gap: 6, padding: '2px 0', alignItems: 'baseline' }}>
+              <input
+                type="checkbox"
+                checked={value.includes(o.value)}
+                disabled={disabled}
+                onChange={() => toggle(o.value)}
+              />
+              {o.value} <span className="sd-muted">({o.count.toLocaleString()})</span>
+            </label>
+          ))}
+        </div>
+      </details>
+    </div>
+  );
+}
+
+type SegmentOptions = Record<'Country' | 'Product', Array<{ value: string; count: number }>>;
+
+/** Lending side panel filter on the mapped Country / Product fields. Every tick
+ * re-runs the whole analysis on the matching loans, so every tab, export,
+ * report and Ask AI follow it. */
+/** Lending: the FX rates the tape was converted to USD at, shown above every tab. */
+function FxRatesBanner() {
+  const { state } = useAppStore();
+  const resp = state.analysisResponse;
+  const rates = (resp?.fxRates ?? []).filter((r) => r.currency !== 'USD');
+  if (!resp || !rates.length) return null;
+  const rate = (v: number) => v.toLocaleString(undefined, { maximumFractionDigits: v < 10 ? 4 : 2 });
+  const perRow = resp.fxBasis === 'row';
+  const breakdown = (r: (typeof rates)[number]) => {
+    const loans = `${r.rows.toLocaleString()} loans`;
+    const where = 'Each loan’s rate is in the "FX Rate (per USD)" column under Data Checks.';
+    return perRow && r.rateLow !== r.rateHigh
+      ? `${r.currency} ${rate(r.rateAvg)} is the average of the rates on each loan’s disbursement date ` +
+          `(${loans}, ${r.dateFrom} to ${r.dateTo}). Lowest ${rate(r.rateLow)}, highest ${rate(r.rateHigh)}. ${where}`
+      : `${r.currency} ${rate(r.rateAvg)} per US$1 on ${r.dateTo}, the latest rate on or before that date, ` +
+          `applied to ${loans}. ${where}`;
+  };
+  return (
+    <div className="sd-fx">
+      <div className="sd-fx__head">
+        <strong>All values in US$</strong>
+        <span className="sd-muted">
+          Converted at {perRow ? 'each loan’s disbursement date (average shown)' : `the extraction date, ${rates[0].dateTo}`}{' '}
+          · local currency per US$1 · hover a rate for how it was worked out
+        </span>
+      </div>
+      <div className="sd-fx__chips">
+        {rates.map((r) => (
+          <HelpTip key={r.currency} text={breakdown(r)}>
+            <span className="sd-fx__chip">
+              <span className="sd-fx__code">{r.currency}</span>
+              <span className="sd-fx__rate">{rate(r.rateAvg)}</span>
+            </span>
+          </HelpTip>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function SegmentFilterPanel() {
+  const { state, dispatch, analyse } = useAppStore();
+  const src = (key: string) => state.mappings.find((m) => m.fieldKey === key)?.sourceColumn ?? '';
+  const mapping: Record<string, string> = {};
+  for (const key of ['Country', 'Product']) {
+    if (src(key) && !src(key).startsWith('typed:')) mapping[key] = src(key);
+  }
+  const [options, setOptions] = useState<SegmentOptions | null>(null);
+  const [busy, setBusy] = useState(false);
+  const ingestId = state.file?.ingestId;
+  const mappingKey = JSON.stringify(mapping);
+  useEffect(() => {
+    if (!ingestId || Object.keys(mapping).length === 0) return;
+    let live = true;
+    getCurrencyProfile({
+      ingestId,
+      mapping,
+      derivedColumns: state.derivedColumns.length ? state.derivedColumns : undefined,
+    })
+      .then((r) => {
+        if (live) setOptions({ Country: r.countries, Product: r.products });
+      })
+      .catch(() => {
+        if (live) setOptions(null);
+      });
+    return () => {
+      live = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ingestId, mappingKey]);
+  if (!options) return null;
+
+  const run = async (filter: Record<string, string[]>) => {
+    setBusy(true);
+    dispatch({ type: 'setSegmentFilter', filter });
+    try {
+      // Passed explicitly: the dispatch above isn't applied to state yet.
+      await analyse(state.dedupeActive, undefined, filter);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const applied = Object.values(state.segmentFilter).some((v) => v.length > 0);
+  return (
+    <aside className="sd-filter-panel">
+      <h3 className="sd-h2" style={{ margin: 0 }}>
+        Filters
+      </h3>
+      {(['Country', 'Product'] as const).map((key) =>
+        options[key].length > 0 ? (
+          <MultiSelect
+            key={key}
+            label={key}
+            options={options[key]}
+            value={state.segmentFilter[key] ?? []}
+            disabled={busy}
+            onChange={(next) => void run({ ...state.segmentFilter, [key]: next })}
+          />
+        ) : null,
+      )}
+      {busy ? <span className="sd-muted">Recalculating…</span> : null}
+      {applied ? (
+        <>
+          <span className="sd-muted">Every tab is filtered to the values ticked above.</span>
+          <Button variant="ghost" onClick={() => void run({})} disabled={busy}>
+            Clear filter
+          </Button>
+        </>
+      ) : null}
+    </aside>
+  );
+}
+
 function LendingSummaryTab() {
   const { state } = useAppStore();
   const m = state.analysisResponse?.summaryMetrics;
@@ -325,16 +470,26 @@ function RentalSummaryTab() {
   const m = resp?.summaryMetrics;
   if (!m) return <Alert tone="info">Run analysis to see the portfolio summary.</Alert>;
   const fxWarning = resp?.fxWarning;
-  const avgChurn = num(resp?.churn?.avg_churn);
+  const breakevenMonth = resp?.ue?.breakeven_month;
+  const breakevenLabel = typeof breakevenMonth === 'number' ? `Month ${breakevenMonth}` : 'n/a';
+  const breakevenPct = fpct(resp?.ue?.pct_collected_for_breakeven, 1);
   return (
     <>
       {fxWarning ? <Alert tone="warning">{fxWarning}</Alert> : null}
       <div className="sd-grid sd-grid--metrics">
         <Metric label="Data up to" value={String(m.dataUpTo ?? '—')} hint="Latest contract start date in the tape." />
         <Metric label="Total Cost of Assets" value={fmoney(m.totalCostOfAssets, '')} hint="Sum of the cost of asset on every contract." />
-        <Metric label="MRR" value={fmoney(m.mrr, '')} hint="Sum of the monthly expected payment on every open contract." />
-        <Metric label="95th %ile Churn" value={fpct(m.pctile95Churn)} hint="Each cohort month: contracts that stopped that month ÷ contracts active that month. This is the 95th percentile of those monthly rates (cohorts with more active leases than the minimum)." />
         <Metric label="MRR / Average Cost" value={fpct(m.mrrOverAvgCost)} hint="Sum of monthly expected payments (all contracts) ÷ sum of asset cost." />
+        <Metric
+          label="Expected Resale Value"
+          value={fpct(resp?.ltv?.expected_resale_value, 1)}
+          hint="Share of asset cost expected back on resale after the stressed loss, before FX - the residual cash that shortens break-even."
+        />
+        <Metric
+          label="Break-even"
+          value={breakevenLabel}
+          hint={`First month cumulative cash flow returns to zero. Break-even threshold: ${breakevenPct} of asset cost collected.`}
+        />
       </div>
       <div className="sd-grid sd-grid--2">
         <div>
@@ -343,99 +498,81 @@ function RentalSummaryTab() {
             rows={[
               ['Date Range', `${m.dateRangeStart} to ${m.dataUpTo ?? m.dateRangeEnd}`, 'Earliest contract start date to the latest one (Data up to).'],
               ['Contracts', fint(m.contractRecords), 'Count of contract rows in the tape.'],
-              ['Unique Assets', fint(m.uniqueAssets), 'Count of distinct asset IDs.'],
+              ['Total Assets (unique)', `${fint(m.assetRecords)}(${fint(m.uniqueAssets)})`, 'Asset records in the tape, with the number of distinct assets in brackets (an asset appears once per contract).'],
               ['Total Collected', fmoney(m.totalCollected), 'Sum of total paid on every contract.'],
+              ['Average Cost per Asset', fmoney(m.avgCostPerAsset), 'Mean cost per unique asset (each asset counted once, so re-leases are not double counted).'],
+              ['Average Monthly Collected', fmoney(m.avgMonthlyCollected), 'Total collected ÷ months from the earliest contract start to the tape as-of date (the Date Range).'],
+              ['MRR', fmoney(m.mrr), 'Sum of the monthly expected payment on every open contract.'],
               ['Avg MRR per Active Contract', fmoney(m.avgMrrPerActiveContract), 'MRR ÷ number of open contracts.'],
-              ['Downpayment %', fpct(m.downpaymentPct), 'Sum of downpayments ÷ sum of asset cost.'],
               ['Lease Tenor (m)', fdec(m.leaseTenorM), "Each contract's term (start to expected end), weighted by asset cost, in months (days ÷ 30.5)."],
-              ['Average Useful Life (m)', fdec(m.avgUsefulLifeM), "Each contract's term (start to expected end), weighted by asset cost, in months - currently the same formula as Lease Tenor."],
-              ['Margin', fpct(m.margin), 'Average total value leased per asset ÷ average original asset cost, minus 1.'],
               ['PvD', fpct(m.pvd), 'Sum of total paid ÷ sum of amount expected to date (all contracts).'],
               ['Utilisation Rate', fpct(m.utilisationRate), 'Assets with an open contract ÷ all assets.'],
-              ['Historical % Collected on Principal', fpct(m.historicalPctCollectedOnPrincipal), 'For assets that reached term: (paid + recovered) ÷ original asset cost. The lowest of the four template estimates is shown.'],
-              ['Average Collection Rate', fpct(m.avgCollectionRate), 'Open contracts only: sum of total paid ÷ sum of amount expected to date.'],
               ['Contracts Churned', fpct(m.contractsChurned), 'Contracts with Closed status ÷ all contracts.'],
-              ['Average Churn (m)', fpct(avgChurn), 'Average of the monthly churn rates (stopped ÷ active) across cohorts with more active leases than the minimum.'],
-              ['Stressed Churn', fpct(m.stressedChurn), '95th %ile churn × stress multiplier (General Inputs), capped at 100%.'],
-              ['Defaulted Contracts > 3m', na(m.defaultedGt3m) ?? fdec(m.defaultedGt3m, 0), 'Count of contracts closed at least N months (General Inputs) before the extraction date.'],
-              ['% Recovered', fpct(m.pctRecovered), 'Defaulted contracts whose asset was redeployed ÷ all defaulted contracts (a count, not value).'],
-              ['Loss Rate (non-recoverability)', fpct(m.lossNonRecoverability), '1 − % Recovered.'],
-              ['Asset LTV (max 95%)', na(m.assetLtv) ?? fpct(m.assetLtv, 1), '(95th %ile recoverability + subscription revenue support) ÷ (1 + FX devaluation), capped at 95%.'],
-              ['Net UE Margin', fpct(m.netUeMargin), "Margin − cost of funding and direct costs over the asset's life."],
-              ['Asset DSLP30', fpct(m.assetDslp30), 'Initial value of active assets with no payment in the last 30 days ÷ initial value of all active assets. Needs a last payment date column.'],
-              ['Receivables Coverage (180d)', fpct(m.receivablesCoverage180d), 'Performing receivables over the next 180 days ÷ debt service due in 180 days (entered in General Inputs).'],
+              ['95th %ile Churn', fpct(m.pctile95Churn), 'Each cohort month: contracts that stopped that month ÷ contracts active that month. The 95th percentile of those monthly rates (cohorts with more active leases than the minimum).'],
+              ['Asset LTV', na(m.assetLtv) ?? fpct(m.assetLtv, 1), 'Resale value (1 − max(sector min, 95th %ile cohort loss × 1.7)) ÷ (1 + FX) × (1 + subscription support). No cap, as in the LTV Calculator. Detail on the LTV tab.'],
+              ['Net UE (Cash Flow)', fpct(num(resp?.ue?.net_ue_cash_flow)), 'UE Model template: IRR of the cash flows after variable costs − Cost of Finance. Detail on the UE Model tab.'],
             ]}
           />
         </div>
-        <RentalCohortChurnChart rows={resp?.cohortRows ?? []} avgChurn={avgChurn} pctile95={num(m.pctile95Churn)} />
+        <RentalCollectedAssetsChart months={resp?.views?.months ?? []} />
       </div>
     </>
   );
 }
 
-/** The rental counterpart of CohortLossRateChart: value of leases started
- * per cohort as bars, monthly churn rate as the line. */
-function RentalCohortChurnChart({ rows, avgChurn, pctile95 }: {
-  rows: Array<Record<string, unknown>>;
-  avgChurn: number | null;
-  pctile95: number | null;
-}) {
-  const data = rows.map((r) => ({
-    cohort: str(r.cohort).slice(0, 7),
-    value: num(r.value_of_leases),
-    churn: num(r.churn_rate),
+/** Summary chart for the rental model: number of assets on book each month
+ * (bars, left axis) and what the contracts started in each month have
+ * collected to date (line, right axis), by month/year. Both series come from
+ * the Views tab's monthly build (RentalResponse.views.months). */
+function RentalCollectedAssetsChart({ months }: { months: RentalViewsMonth[] }) {
+  const data = months.map((r) => ({
+    month: new Date(r.report_month).toLocaleDateString(undefined, { month: 'short', year: '2-digit' }),
+    collected: r.collected_to_date_full,
+    assets: r.monthly_asset_base_full,
   }));
-  if (!data.length) return null;
+  if (!data.length) {
+    return (
+      <div className="sd-card">
+        <h2 className="sd-h2">Collected and Assets by Month</h2>
+        <Alert tone="info">Run the analysis again to build the monthly series.</Alert>
+      </div>
+    );
+  }
   return (
     <div className="sd-card">
-      <h2 className="sd-h2">Cohort Churn Rates</h2>
+      <h2 className="sd-h2">Collected and Assets by Month</h2>
       <ResponsiveContainer width="100%" height={340}>
         <ComposedChart data={data} margin={{ top: 8, right: 16, bottom: 0, left: -8 }}>
           <CartesianGrid stroke="#e7ecee" vertical={false} />
-          <XAxis dataKey="cohort" tick={{ fontSize: 11, fill: '#666' }} />
+          <XAxis dataKey="month" tick={{ fontSize: 11, fill: '#666' }} />
           <YAxis
             yAxisId="left"
+            allowDecimals={false}
             tick={{ fontSize: 11, fill: '#666' }}
-            tickFormatter={(v) => (typeof v === 'number' ? v.toLocaleString(undefined, { notation: 'compact' }) : String(v))}
+            tickFormatter={(v) => (typeof v === 'number' ? v.toLocaleString() : String(v))}
           />
           <YAxis
             yAxisId="right"
             orientation="right"
             tick={{ fontSize: 11, fill: '#666' }}
-            tickFormatter={(v) => (typeof v === 'number' ? `${(v * 100).toFixed(0)}%` : String(v))}
+            tickFormatter={(v) => (typeof v === 'number' ? v.toLocaleString(undefined, { notation: 'compact' }) : String(v))}
           />
-          <Tooltip
-            formatter={(v, name) =>
-              name === 'Churn Rate' && typeof v === 'number' ? pct(v, 2) : typeof v === 'number' ? fnum(v) : v
-            }
-          />
-          <Legend />
-          <Bar yAxisId="left" dataKey="value" fill="#B8BEC6" name="Value of Leases" />
-          {avgChurn !== null && (
-            <ReferenceLine
-              yAxisId="right"
-              y={avgChurn}
-              stroke="#6B7280"
-              strokeDasharray="6 6"
-              label={{ value: `Avg: ${pct(avgChurn, 2)}`, position: 'insideTopLeft', fill: '#6B7280', fontSize: 11 }}
-            />
-          )}
-          {pctile95 !== null && (
-            <ReferenceLine
-              yAxisId="right"
-              y={pctile95}
-              stroke="#d62728"
-              strokeDasharray="6 6"
-              label={{ value: `95th %ile: ${pct(pctile95, 2)}`, position: 'insideTopRight', fill: '#d62728', fontSize: 11 }}
-            />
-          )}
-          <Line yAxisId="right" dataKey="churn" stroke="#E8632A" strokeWidth={2.5} dot={{ r: 3 }} name="Churn Rate" connectNulls />
+          <Tooltip formatter={(v) => (typeof v === 'number' ? fnum(v) : v)} />
+          <Bar yAxisId="left" dataKey="assets" fill="#B8BEC6" name="Number of assets" />
+          <Line yAxisId="right" dataKey="collected" stroke="#E8632A" strokeWidth={2.5} dot={{ r: 3 }} name="Collected to date" connectNulls />
         </ComposedChart>
       </ResponsiveContainer>
-      <p className="sd-muted">
-        Grey bars: value of leases started per cohort (cohorts with at least the minimum new leases).
-        Orange line: monthly churn rate. Avg and 95th %ile use cohorts above the minimum active leases.
-      </p>
+      <ul className="sd-muted" style={{ margin: '12px 0 0', paddingLeft: 16, display: 'flex', flexDirection: 'column', gap: 4 }}>
+        <li>
+          <span style={{ display: 'inline-block', width: 10, height: 10, background: '#B8BEC6', marginRight: 6 }} />
+          <strong>Number of assets</strong> (bars, left axis): assets on book at that month-end.
+        </li>
+        <li>
+          <span style={{ display: 'inline-block', width: 12, height: 3, background: '#E8632A', marginRight: 6, verticalAlign: 'middle' }} />
+          <strong>Collected to date</strong> (line, right axis): total paid to date by the contracts that started
+          in that month. A snapshot tape has no collections per month, so this is cumulative, not in-month.
+        </li>
+      </ul>
     </div>
   );
 }
@@ -450,18 +587,20 @@ function SummaryTab() {
 // (the data-quality findings).
 function DataChecksTab() {
   const { state } = useAppStore();
-  const [subTab, setSubTab] = useState<'input' | 'checks' | 'asset'>('input');
+  const [subTab, setSubTab] = useState<'input' | 'checks' | 'asset' | 'tamper'>('input');
   const subTabs = [
     { id: 'input', label: 'Data Input' },
     // Rental only: the per-asset build the checks and covenants rest on.
     ...(state.modelKey === 'rental' ? [{ id: 'asset', label: 'Asset View' }] : []),
     { id: 'checks', label: 'Checks' },
+    { id: 'tamper', label: 'Tamper Checks' },
   ];
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-      <Tabs items={subTabs} value={subTab} onChange={(v) => setSubTab(v as 'input' | 'checks' | 'asset')} />
+      <Tabs items={subTabs} value={subTab} onChange={(v) => setSubTab(v as 'input' | 'checks' | 'asset' | 'tamper')} />
       {subTab === 'input' && <DataInputGridTab />}
       {subTab === 'checks' && <ChecksList />}
+      {subTab === 'tamper' && <TamperChecksTab />}
       {subTab === 'asset' && <AssetViewTab />}
       {subTab === 'input' && state.modelKey === 'revolving' ? <RevolvingOutputsTab /> : null}
       {subTab === 'checks' && state.modelKey === 'revolving' ? (
@@ -542,8 +681,84 @@ function DataInputGridTab() {
   );
 }
 
+const TAMPER_COLOUR: Record<TamperCheck['Result'], string> = {
+  Pass: 'var(--sd-success, #2e7d32)',
+  Fail: 'var(--sd-danger, #c62828)',
+  'N/A': 'var(--sd-muted, #888)',
+};
+
+/** Data Checks > Tamper Checks: pass/fail document tampering tests on the
+ * uploaded dataset file and every supporting document. */
+function TamperChecksTab() {
+  const { state } = useAppStore();
+  const ingestId = state.file?.ingestId;
+  const [tape, setTape] = useState<{ name: string; checks: TamperCheck[] } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    if (!ingestId) return;
+    let live = true;
+    setTape(null);
+    setError(null);
+    fetchTamperChecks(ingestId)
+      .then((r) => live && setTape(r))
+      .catch((e) => {
+        if (!live) return;
+        const msg = e instanceof Error ? e.message : '';
+        setError(
+          /not found/i.test(msg)
+            ? 'Tamper checks are unavailable for this upload: the server was restarted or the upload expired. ' +
+                'Re-upload the file (New analysis) to run them.'
+            : msg || 'Could not run tamper checks.',
+        );
+      });
+    return () => {
+      live = false;
+    };
+  }, [ingestId]);
+
+  const files = [
+    ...(tape ? [tape] : []),
+    ...state.contextDocuments
+      .filter((d) => d.tamperChecks?.length)
+      .map((d) => ({ name: d.name, checks: d.tamperChecks! })),
+  ];
+  const columns: TableColumn<TamperCheck>[] = [
+    { key: 'Test', header: 'Test' },
+    {
+      key: 'Result',
+      header: 'Result',
+      render: (c) => <strong style={{ color: TAMPER_COLOUR[c.Result] }}>{c.Result}</strong>,
+    },
+    { key: 'Detail', header: 'Detail' },
+  ];
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+      <h2 className="sd-h2">Tamper Checks</h2>
+      <p className="sd-muted">
+        Indicators, not proof: a genuine file can fail a test (for example after being re-saved). Investigate any
+        fail before relying on the file.
+      </p>
+      {error && <Alert tone="warning">{error}</Alert>}
+      {!tape && !error && ingestId && <Alert tone="info">Running tamper checks...</Alert>}
+      {files.map((f) => {
+        const fails = f.checks.filter((c) => c.Result === 'Fail').length;
+        const passes = f.checks.filter((c) => c.Result === 'Pass').length;
+        return (
+          <div className="sd-card" key={f.name}>
+            <Alert tone={fails ? 'warning' : 'success'}>
+              <strong>{f.name}</strong> - {passes} passed, {fails} failed
+            </Alert>
+            <Table columns={columns} rows={f.checks} />
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 function ChecksList() {
-  const { state, analyse } = useAppStore();
+  const { state, dispatch, analyse } = useAppStore();
   const isRental = state.modelKey === 'rental';
   const checks: QualityCheck[] =
     (state.modelKey === 'revolving'
@@ -552,6 +767,24 @@ function ChecksList() {
         ? state.rentalResponse?.checks
         : state.analysisResponse?.checks) ?? [];
   const [deduping, setDeduping] = useState(false);
+  const [swapRerun, setSwapRerun] = useState(false);
+  const fixSwapped = state.generalInputs.rentalFixSwappedDates ?? false;
+
+  // "Fix swapped dates": store the choice in General Inputs (so later re-runs
+  // and saved runs keep it), then re-run on the stored upload. The re-run
+  // waits for the render after the dispatch - analyse() reads the store as of
+  // its own render, so calling it straight after dispatch would send the old value.
+  useEffect(() => {
+    if (!swapRerun) return;
+    void analyse(state.dedupeActive)
+      .catch(() => undefined) // analyse() already dispatches analysisFail
+      .finally(() => setSwapRerun(false));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [swapRerun, fixSwapped]);
+  const onFixSwapped = (e: ChangeEvent<HTMLInputElement>) => {
+    dispatch({ type: 'setGeneralInputs', inputs: { rentalFixSwappedDates: e.target.checked } });
+    setSwapRerun(true);
+  };
   const [escalating, setEscalating] = useState<string | null>(null);
   const [escalateResults, setEscalateResults] = useState<Record<string, EscalateResult>>({});
 
@@ -611,6 +844,17 @@ function ChecksList() {
         return (
           <div className="sd-card" key={key}>
             <Alert tone={c.level}>{c.message}</Alert>
+            {c.check_id === 'excel_swapped_dates' && (
+              <label
+                className="sd-muted"
+                style={{ display: 'inline-flex', gap: 6, alignItems: 'center', cursor: 'pointer', marginTop: 8 }}
+              >
+                <input type="checkbox" checked={fixSwapped} onChange={onFixSwapped} disabled={swapRerun} />
+                {swapRerun
+                  ? 'Re-running analysis…'
+                  : 'Fix swapped dates: swap day and month back on these dates, then re-run analysis (applies to every date column)'}
+              </label>
+            )}
             {c.detail && c.detail.length > 0 ? (
               c.detail_expander ? (
                 <details>
@@ -1053,42 +1297,98 @@ function LendingCohortsTab() {
 }
 
 function RentalCohortsTab() {
-  const { state } = useAppStore();
+  const { state, dispatch, analyse } = useAppStore();
   const rows = state.rentalResponse?.cohortRows ?? [];
+  const minDefaults = state.generalInputs.rentalMinDefaults ?? 10;
+  const [applying, setApplying] = useState(false);
   if (rows.length === 0) return <Alert tone="info">No lease cohorts passed the minimum filter.</Alert>;
-  return <RecordTable rows={rows} />;
+  const qualifying = rows.filter((r) => (num(r['defaulted']) ?? 0) >= minDefaults).length;
+  const apply = async () => {
+    setApplying(true);
+    try {
+      await analyse(state.dedupeActive);
+    } finally {
+      setApplying(false);
+    }
+  };
+  return (
+    <>
+      <div style={{ display: 'flex', alignItems: 'flex-end', gap: 8, flexWrap: 'wrap', marginBottom: 12 }}>
+        <div className="sd-field" style={{ maxWidth: 260 }}>
+          <span>Minimum defaults per cohort (LTV loss)</span>
+          <Input
+            type="number"
+            min={1}
+            step={1}
+            value={minDefaults}
+            onChange={(e) =>
+              dispatch({
+                type: 'setGeneralInputs',
+                inputs: { rentalMinDefaults: Math.max(1, Number(e.target.value) || 1) },
+              })
+            }
+          />
+        </div>
+        <Button variant="secondary" onClick={() => void apply()} loading={applying}>
+          Apply to analysis
+        </Button>
+      </div>
+      <div className="sd-grid sd-grid--metrics">
+        <Metric label="Cohorts shown" value={String(rows.length)} hint="Lease cohorts meeting the 'Minimum loans per cohort' (General Inputs)." />
+        <Metric
+          label="Cohorts with enough defaults"
+          value={String(qualifying)}
+          hint="Cohorts with at least this many defaulted contracts. Only these (and only those 12+ months old) feed the 95th %ile loss in the LTV; with none, the sector minimum is used."
+        />
+      </div>
+      <RecordTable rows={rows} />
+    </>
+  );
 }
 
 function AssetViewTab() {
   const { state } = useAppStore();
   const rows = state.rentalResponse?.assetView ?? [];
+  const contracts = state.rentalResponse?.assetContracts ?? [];
+  const byAsset = new Map<string, Array<Record<string, unknown>>>();
+  for (const c of contracts) {
+    const k = str(c.asset_id);
+    byAsset.set(k, [...(byAsset.get(k) ?? []), c]);
+  }
   if (rows.length === 0) return <Alert tone="info">No asset-view rows.</Alert>;
-  return <RecordTable rows={rows} />;
-}
-
-function TsCovenantsTab() {
-  const { state } = useAppStore();
-  const ts = state.rentalResponse?.ts;
-  const hasValues = ts && Object.values(ts).some((v) => v !== null && v !== undefined && v !== '');
-  if (!hasValues) return <Alert tone="info">No TS covenants computed (debt service 180d not provided).</Alert>;
-  return <MetricTable title="TS Covenants" data={ts!} />;
-}
-
-function GeneralAnalysisTab() {
-  const { state } = useAppStore();
-  const general = state.rentalResponse?.general;
-  if (!general) return <Alert tone="info">No general analysis.</Alert>;
+  const day = (v: unknown) => (v ? str(v).slice(0, 10) : '—');
+  const contractCols: TableColumn<Record<string, unknown>>[] = [
+    { key: 'contract_id', header: 'Contract', render: (r) => str(r.contract_id) || '—' },
+    { key: 'start_date', header: 'Start', render: (r) => day(r.start_date) },
+    { key: 'expected_end_date', header: 'Expected end', render: (r) => day(r.expected_end_date) },
+    { key: 'closed_date', header: 'Closed', render: (r) => day(r.closed_date) },
+    { key: 'status', header: 'Status', render: (r) => str(r.status) },
+    { key: 'monthly_expected_payment', header: 'Monthly payment', align: 'right', mono: true, render: (r) => fnum(num(r.monthly_expected_payment)) },
+    { key: 'amount_expected_to_date', header: 'Expected to date', align: 'right', mono: true, render: (r) => fnum(num(r.amount_expected_to_date)) },
+    { key: 'total_paid', header: 'Paid', align: 'right', mono: true, render: (r) => fnum(num(r.total_paid)) },
+  ];
   return (
-    <MetricTable title="General Analysis" data={general} />
+    <>
+      <p className="sd-muted">One row per asset. Click ▸ to see that asset&apos;s contracts, oldest first.</p>
+      <RecordTable
+        rows={rows}
+        expand={(r) => {
+          const list = byAsset.get(str(r.asset_id)) ?? [];
+          return list.length ? <Table columns={contractCols} rows={list} /> : <span className="sd-muted">No contracts found.</span>;
+        }}
+      />
+    </>
   );
 }
 
 function RecordTable({
   rows,
   header = (key) => key,
+  expand,
 }: {
   rows: Array<Record<string, unknown>>;
   header?: (key: string) => ReactNode;
+  expand?: (row: Record<string, unknown>) => ReactNode;
 }) {
   const cols = Object.keys(rows[0] ?? {}).map((key) => ({
     key,
@@ -1100,12 +1400,65 @@ function RecordTable({
       return <span className={n != null ? 'sd-mono' : undefined}>{n != null ? fnum(n) : str(r[key])}</span>;
     },
   }));
-  return <Table columns={cols} rows={rows} />;
+  return <Table columns={cols} rows={rows} expand={expand} />;
 }
 
 /** Client-side IRR (internal rate of return) via Newton-Raphson, mirroring
  * numpy_financial's npf.irr used by app.py's UE Model tab. Returns null
  * (matching npf.irr raising) when it can't converge. */
+type CashflowRow = Record<string, number | null>;
+
+/** Month-by-month cash flows for one average asset behind the Gross IRR. */
+function RentalCashflowTable({ rows }: { rows: CashflowRow[] }) {
+  if (!rows.length) return null;
+  const amt = rows[0]['net_cash_flow_amt'] != null;
+  const v = (r: CashflowRow, k: string) => r[amt ? `${k}_amt` : k];
+  const fmt = (x: number | null | undefined) =>
+    x == null || !Number.isFinite(x) || Math.abs(x) < 1e-9
+      ? '-'
+      : amt
+        ? Math.round(x).toLocaleString()
+        : `${(x * 100).toFixed(2)}%`;
+  const keys: Array<[string, string]> = [
+    ['asset_cost', 'Asset cost'],
+    ['downpayment', 'Down payment'],
+    ['collections', 'Collections'],
+    ['asset_sale', 'Asset sale'],
+    ['variable_costs', 'Variable costs'],
+    ['net_cash_flow', 'Net cash flow'],
+    ['cumulative', 'Cumulative'],
+  ];
+  const cols: TableColumn<CashflowRow>[] = [
+    { key: 'month', header: 'Month', align: 'right', render: (r) => String(r['month']) },
+    ...keys.map(([k, label]) => ({ key: k, header: label, align: 'right' as const, render: (r: CashflowRow) => fmt(v(r, k)) })),
+  ];
+  const chart = rows.map((r) => ({ month: r['month'], net: v(r, 'net_cash_flow'), cumulative: v(r, 'cumulative') }));
+  return (
+    <div className="sd-card" style={{ marginTop: 16 }}>
+      <h3 className="sd-h2" style={{ marginTop: 0 }}>Monthly Cash Flows (average asset)</h3>
+      <p className="sd-muted">
+        The cash flows the Gross IRR is calculated on, {amt ? 'in currency for an average-cost asset' : 'as % of asset cost'}.
+        Variable costs are the upfront, ongoing and end costs typed in above.
+      </p>
+      <ResponsiveContainer width="100%" height={300}>
+        <ComposedChart data={chart} margin={{ top: 8, right: 24, bottom: 8, left: 0 }}>
+          <CartesianGrid stroke="#e7ecee" vertical={false} />
+          <XAxis dataKey="month" tick={{ fontSize: 11, fill: '#666' }} />
+          <YAxis tick={{ fontSize: 11, fill: '#666' }} tickFormatter={(x: number) => fmt(x)} />
+          <Tooltip formatter={(x) => (typeof x === 'number' ? fmt(x) : x)} />
+          <Legend wrapperStyle={{ fontSize: 11, paddingTop: 16 }} />
+          <ReferenceLine y={0} stroke="#6B7280" strokeDasharray="4 4" />
+          <Bar dataKey="net" fill="#B8BEC6" name="Net cash flow" />
+          <Line dataKey="cumulative" stroke="#E8632A" strokeWidth={2.5} dot={false} name="Cumulative" />
+        </ComposedChart>
+      </ResponsiveContainer>
+      <div style={{ marginTop: 12, maxHeight: 360, overflow: 'auto' }}>
+        <Table columns={cols} rows={rows} />
+      </div>
+    </div>
+  );
+}
+
 function irr(cashflows: number[]): number | null {
   if (cashflows.length === 0) return null;
   let rate = 0.1;
@@ -1163,46 +1516,174 @@ function LendingUeCohortChart({ rows, title, yCol, yFmt, avg, avgLabel, color }:
 }
 
 /** The rental Unit Economics tab, in the Lending / Revolving layout:
- * Overview, Repayment Curve (with the TS Covenants below it), Churn
- * Analysis and UE Model sub-tabs. */
+ * Overview, Repayment Curve and UE Model
+ * sub-tabs. Churn lives on the LTV tab, where it drives the MRR multiplier. */
 function RentalUnitEconomicsTab() {
   const { state } = useAppStore();
-  const [subTab, setSubTab] = useState<'overview' | 'curve' | 'churn' | 'model'>('overview');
+  const [subTab, setSubTab] = useState<'overview' | 'curve' | 'model'>('overview');
   const subTabs = [
     { id: 'overview', label: 'Overview' },
     { id: 'curve', label: 'Repayment Curve' },
-    { id: 'churn', label: 'Churn Analysis' },
     { id: 'model', label: 'UE Model' },
   ];
   const resp = state.rentalResponse;
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-      <Tabs items={subTabs} value={subTab} onChange={(v) => setSubTab(v as 'overview' | 'curve' | 'churn' | 'model')} />
+      <Tabs items={subTabs} value={subTab} onChange={(v) => setSubTab(v as 'overview' | 'curve' | 'model')} />
       {subTab === 'overview' ? (
         <RentalUeOverviewTab />
-      ) : subTab === 'churn' ? (
-        <ChurnTab />
       ) : subTab === 'curve' ? (
         resp ? (
           <>
             <RentalRepaymentCurve rows={resp.curveRows ?? []} observed={num(resp.ue?.monthly_observed_repayment)} />
             {(resp.curveRows ?? []).length > 0 && <RecordTable rows={resp.curveRows ?? []} />}
-            <TsCovenantsTab />
           </>
         ) : (
           <Alert tone="info">Run analysis to see the repayment curve.</Alert>
         )
       ) : (
-        <Alert tone="info">
-          The Rental UE Model (editable cost assumptions, IRR and net unit economics, from the Asset
-          Rental / Subscriptions UE template) is the next step and is not built yet.
-        </Alert>
+        <RentalUeModelTab />
       )}
     </div>
   );
 }
 
-/** Rental UE Overview: three grouped metric rows and four per-cohort
+/** Rental UE Model sub-tab - the Asset Rental / Subscriptions UE Model
+ * template for one average asset. Every figure comes from the engine
+ * (ue_analysis) so the screen, covenants, Ask AI and the export agree; the
+ * cost inputs and the historical / implied choice live in General Inputs and
+ * take effect on Apply. */
+function RentalUeModelTab() {
+  const { state, dispatch, analyse } = useAppStore();
+  const ue = state.rentalResponse?.ue as Record<string, unknown> | undefined;
+  const inputs: RentalUeInputs = { ...RENTAL_UE_DEFAULTS, ...state.generalInputs.rentalUe };
+  const set = (patch: Partial<RentalUeInputs>) =>
+    dispatch({ type: 'setGeneralInputs', inputs: { rentalUe: { ...inputs, ...patch } } });
+  if (!ue) return <Alert tone="info">Run analysis to see the UE Model.</Alert>;
+
+  const estimates: Array<[string, number | null]> = [
+    ['historical', num(ue['pct_collected_historical'])],
+    ['estimate II', num(ue['pct_collected_estimate_ii'])],
+    ['estimate I', num(ue['pct_collected_estimate'])],
+    ['estimate III', num(ue['pct_collected_estimate_iii'])],
+  ];
+  const basis = ue['irr_basis'] == null ? null : str(ue['irr_basis']);
+  const source = str(ue['pct_collected_source']);
+  const collected = basis === 'template' ? num(ue['historical_pct_collected_on_principal']) : null;
+  const tenor = num(ue['lease_tenor_m']);
+  const assetCost = num(ue['avg_original_asset_value']);
+  const grossIrr = num(ue['irr_gross']);
+  const netUeCf = num(ue['net_ue_cash_flow']);
+
+  const fmtPct = (v: number | null | undefined) => (v == null || !Number.isFinite(v) ? 'n/a' : `${(v * 100).toFixed(2)}%`);
+  const fmtPct1 = (v: number | null | undefined) => (v == null || !Number.isFinite(v) ? 'n/a' : `${(v * 100).toFixed(1)}%`);
+  const money = (v: number | null) => (v == null ? 'n/a' : v.toLocaleString(undefined, { maximumFractionDigits: 0 }));
+  const costInput = (label: string, key: keyof RentalUeInputs) => (
+    <label style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
+      <div className="sd-muted" style={{ flex: 1 }}>{label}</div>
+      <Input
+        type="number"
+        min={0}
+        step={0.1}
+        value={Number((inputs[key] * 100).toFixed(4))}
+        onChange={(e) => set({ [key]: Math.max(0, Number(e.target.value) || 0) / 100 })}
+      />
+    </label>
+  );
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+      <div className="sd-card">
+        <span className="sd-muted" style={{ display: 'inline-block', background: '#f5d90a', color: '#16312E', padding: '2px 8px', borderRadius: 4, fontSize: '.8rem', fontWeight: 600 }}>
+          Manual inputs (not in a contract tape)
+        </span>
+        <p className="sd-muted" style={{ marginTop: 8 }}>
+          UE Model template. Variable costs are % of asset cost over the life: upfront (acquisition) at the
+          start, ongoing (collections/servicing) spread over the term, end (recovery/closure) at the term.
+          Cost of finance is % per annum. 0 if not applicable. Press Apply to recalculate.
+        </p>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 10, marginTop: 8 }}>
+          {costInput('Upfront costs (% of asset cost)', 'upfrontCostPct')}
+          {costInput('Ongoing costs (% of asset cost over life)', 'ongoingCostPct')}
+          {costInput('Costs at term end (% of asset cost)', 'endCostPct')}
+          {costInput('Finance cost (% p.a.)', 'fundingCostPct')}
+          {costInput('Facility fee - annualised (% p.a.)', 'facilityFeePct')}
+          {costInput('Hedge cost - annualised (% p.a.)', 'hedgeCostPct')}
+        </div>
+        <div style={{ marginTop: 10 }}>
+          <Button variant="secondary" onClick={() => void analyse(state.dedupeActive)}>
+            Apply
+          </Button>
+        </div>
+      </div>
+
+      {basis === 'template' && source !== 'historical' && (
+        <Alert tone="info">
+          <strong>Implied % collected used.</strong>{' '}
+          {num(ue['pct_collected_historical']) == null
+            ? 'No historical figure: no first leases have reached term yet.'
+            : (num(ue['lease_tenor_m']) ?? 0) > 18
+              ? 'Historical not used: the lease tenor is over 18 months (Guide).'
+              : 'Historical not used: too few first leases have reached term (Guide).'}{' '}
+          {source === 'estimate II'
+            ? 'Implied = monthly observed repayment × tenor.'
+            : `Implied uses ${source || 'n/a'}: the repayment curve has no month with more assets than the minimum per cohort (General Inputs), so monthly observed repayment can't be measured. For a small book, lower the minimum.`}
+        </Alert>
+      )}
+
+      {basis == null && (
+        <Alert tone="warning">
+          No payment data in the tape, so % collected, the IRR and net unit economics can't be calculated.
+          Request the payment history from the client.
+        </Alert>
+      )}
+
+      <div className="sd-grid sd-grid--2">
+        <div className="sd-card">
+          <div className="sd-muted">Gross IRR</div>
+          <div className="sd-metric__value" style={{ color: grossIrr != null && grossIrr < 0 ? '#d62728' : '#2ca02c' }}>
+            {fmtPct1(grossIrr)}
+          </div>
+          <p className="sd-muted" style={{ marginTop: 6 }}>
+            The annualized return on an average asset after variable costs, before cost of finance: asset cost
+            paid out less the down-payment and upfront costs, versus % collected on principal in equal monthly
+            amounts over the term less ongoing costs, plus the asset sale less end costs. Same basis as the
+            lending model. Before variable costs: {fmtPct1(num(ue['irr_before_costs']))} (the UE Model sheet's
+            &quot;Gross IRR&quot; row).
+          </p>
+        </div>
+        <div className="sd-card">
+          <div className="sd-muted">Net Unit Economics (Cash Flow)</div>
+          <div className="sd-metric__value" style={{ color: netUeCf != null && netUeCf < 0 ? '#d62728' : '#2ca02c' }}>
+            {fmtPct1(netUeCf)}
+          </div>
+          <p className="sd-muted" style={{ marginTop: 6 }}>
+            Gross IRR minus Cost of Finance (Finance cost + Facility fee + Hedge cost, % p.a.).
+          </p>
+        </div>
+      </div>
+
+      <SnapshotTable
+        rows={[
+          ['Avg Asset Cost', money(assetCost), 'Average cost of the asset on its first lease.'],
+          ['Down-payment %', fmtPct(num(ue['downpayment_pct'])), 'Upfront earnings received at month 0: sum of down-payments ÷ sum of asset cost.'],
+          ['Lease Tenor', tenor != null ? `${tenor.toFixed(1)} months` : 'n/a', 'Contract term weighted by asset cost; the cash flows run over this many months.'],
+          [`% Collected on Principal (${source || 'n/a'})`, fmtPct(collected), `Collected against the asset over the term, excluding sale value (UE Model template), received in equal monthly amounts. All estimates: ${estimates.map(([k, v]) => `${k} ${fmtPct1(v)}`).join(', ')}.`],
+          ['Asset Sale %', fmtPct(num(ue['sale_pct'])), 'Resale of assets back in hand and not re-leased, as % of asset cost (value at close × resale rate), received at the end of the term.'],
+          ['Break-even', ue['breakeven_month'] == null ? 'n/a' : `month ${str(ue['breakeven_month'])}`, 'First month the cumulative cash flow (after variable costs) is back to zero; n/a if it never is.'],
+        ]}
+      />
+      <RentalCashflowTable rows={Array.isArray(ue['cashflows']) ? (ue['cashflows'] as CashflowRow[]) : []} />
+
+      <p className="sd-muted">
+        {(num(ue['n_first_leases_at_term']) ?? 0).toLocaleString()} first leases have reached term - % collected
+        uses the {source || 'n/a'} estimate.
+      </p>
+    </div>
+  );
+}
+
+/** Rental UE Overview: one metric row and four per-cohort
  * charts, each with its portfolio average line. */
 function RentalUeOverviewTab() {
   const { state } = useAppStore();
@@ -1214,29 +1695,19 @@ function RentalUeOverviewTab() {
     Cohort: str(r.cohort).slice(0, 7),
     PvD: num(r.pvd),
     Churn: num(r.churn_rate),
+    Active: num(r.active_leases_in_month),
+    Stopped: num(r.defaulted_leases_in_month),
     Margin: num(extra.get(str(r.cohort))?.margin),
     Tenor: num(extra.get(str(r.cohort))?.lease_tenor_m),
   }));
   const pct1 = (v: number) => `${(v * 100).toFixed(1)}%`;
   const avgChurn = num(resp.churn?.avg_churn);
 
-  const rows: Array<Array<[string, string, string]>> = [
+  // Only tiles not already on the Summary tab or the UE Model sub-tab.
+  const rows: Array<Array<[string, string, string?]>> = [
     [
-      ['Downpayment %', fpct(ue['downpayment_pct'], 1), 'Sum of downpayments ÷ sum of asset cost.'],
-      ['Lease Tenor (m)', fdec(ue['lease_tenor_m']), "Each contract's term (start to expected end), weighted by asset cost, in months (days ÷ 30.5)."],
-      ['Margin', fpct(ue['margin'], 1), 'Average total value leased per asset ÷ average original asset cost, minus 1.'],
-      ['Utilisation Rate', fpct(ue['utilisation_rate'], 1), 'Assets with an open contract ÷ all assets.'],
-    ],
-    [
-      ['PvD', fpct(ue['pvd'], 1), 'Sum of total paid ÷ sum of amount expected to date (all contracts).'],
-      ['Historical % Collected on Principal', fpct(ue['historical_pct_collected_on_principal'], 1), 'For assets that reached term: (paid + recovered) ÷ original asset cost. The lowest of the four template estimates is shown.'],
       ['Monthly Observed Repayment', fpct(ue['monthly_observed_repayment'], 2), 'Average monthly collection as % of asset cost over months 1-19 on books, weighted by asset cost (repayment curve).'],
-    ],
-    [
-      ['Funding Cost (% p.a.)', fpct(ue['funding_cost_pct'], 2), 'Annual cost of funding, from General Inputs.'],
-      ['Direct Cost (% p.a.)', fpct(ue['direct_cost_pct'], 2), 'Annual direct cost, from General Inputs.'],
-      ['Cost of Funding over Life', fpct(ue['cost_of_funding_over_life_pct'], 2), '(Funding cost + direct cost) × lease tenor ÷ 12.'],
-      ['Net UE Margin', fpct(ue['net_margin'], 1), 'Margin − cost of funding over life.'],
+      ['Margin', fpct(ue['margin'], 1), 'Average total value leased per asset ÷ average original asset cost, minus 1 - the contracted margin, a sense-check on the product economics.'],
     ],
   ];
 
@@ -1255,6 +1726,7 @@ function RentalUeOverviewTab() {
           <LendingUeCohortChart rows={chart} title="Lease Tenor per Cohort (m)" yCol="Tenor" yFmt={(v) => v.toFixed(1)} avg={num(ue['lease_tenor_m'])} avgLabel={`Avg: ${fdec(ue['lease_tenor_m'])} m`} color="#2ca02c" />
           <LendingUeCohortChart rows={chart} title="PvD per Cohort" yCol="PvD" yFmt={pct1} avg={num(ue['pvd'])} avgLabel={`Avg: ${pct(num(ue['pvd']), 1)}`} color="#ff7f0e" />
           <LendingUeCohortChart rows={chart} title="Churn per Cohort" yCol="Churn" yFmt={pct1} avg={avgChurn} avgLabel={`Avg: ${pct(avgChurn, 1)}`} color="#1f77b4" />
+          <LendingUeCohortChart rows={chart} title="Active Contracts per Month" yCol="Active" yFmt={(v) => fnum(v)} avg={null} avgLabel="" color="#155b54" />
         </div>
       )}
     </>
@@ -1289,7 +1761,7 @@ function RentalRepaymentCurve({ rows, observed }: { rows: Array<Record<string, u
             <YAxis yAxisId="left" tick={{ fontSize: 11, fill: '#666' }} allowDecimals={false} />
             <YAxis yAxisId="right" orientation="right" tick={{ fontSize: 11, fill: '#666' }} tickFormatter={pctTick} />
             <Tooltip formatter={(v, name) => (name === 'Assets' ? fnum(v as number) : typeof v === 'number' ? pct(v, 1) : v)} />
-            <Legend />
+            <Legend wrapperStyle={{ fontSize: 11, paddingTop: 16 }} />
             <Bar yAxisId="left" dataKey="assets" fill="#B8BEC6" name="Assets" />
             <Line yAxisId="right" dataKey="paidOverCost" stroke="#155b54" strokeWidth={2.5} dot={{ r: 3 }} name="% of Cost Collected" connectNulls />
           </ComposedChart>
@@ -1622,20 +2094,6 @@ function UnitEconomicsTab() {
 function LtvTab() {
   const { state } = useAppStore();
   return state.modelKey === 'rental' ? <RentalLtvTab /> : <LendingLtvTab />;
-}
-
-function ChurnTab() {
-  const { state } = useAppStore();
-  const churn = state.rentalResponse?.churn;
-  if (!churn) return <Alert tone="info">Run analysis to see churn metrics.</Alert>;
-  const all = churn as Record<string, unknown>;
-  const rest = Object.fromEntries(Object.entries(all).filter(([k]) => k !== 'residual_curve'));
-  return (
-    <>
-      <KeyValueCards data={rest} />
-      <MetricTable title="Churn summary" data={rest} />
-    </>
-  );
 }
 
 const CHART_COLORS = ['#1f77b4', '#cb4b3a', '#2a9d5c', '#8855cc', '#d4a017', '#357a8c'];
@@ -2097,7 +2555,7 @@ export function AnalysisSession({
     { id: 'checks', label: 'Data Checks' },
     { id: 'ue', label: 'Unit Economics' },
     { id: 'ltv', label: 'LTV Analysis' },
-    { id: 'general', label: 'General Analysis' },
+    { id: 'views', label: 'Views' },
     { id: 'viz', label: 'Custom Visualizations' },
     { id: 'ai', label: 'Ask AI' },
     { id: 'feedback', label: 'Feedback' },
@@ -2112,7 +2570,17 @@ export function AnalysisSession({
     { id: 'ai', label: 'Ask AI' },
     { id: 'feedback', label: 'Feedback' },
   ];
-  const tabs = isRevolving ? revolvingTabs : isRental ? rentalTabs : lendingTabs;
+  // Aggregate cohort / monthly rental data: its own result set and tabs.
+  const isCohort = isRental && state.rentalFormat === 'cohort';
+  const cohortTabs = [
+    { id: 'cohSummary', label: 'Summary' },
+    { id: 'cohChecks', label: 'Data Checks' },
+    { id: 'cohCohorts', label: 'Cohorts' },
+    { id: 'cohUe', label: 'Unit Economics' },
+    { id: 'cohViews', label: 'Views' },
+    { id: 'feedback', label: 'Feedback' },
+  ];
+  const tabs = isCohort ? cohortTabs : isRevolving ? revolvingTabs : isRental ? rentalTabs : lendingTabs;
   const [tab, setTab] = useState<string>(tabs[0].id);
 
   const error = state.analysisError;
@@ -2121,12 +2589,16 @@ export function AnalysisSession({
     <div>
       {error ? <Alert tone="error">{error}</Alert> : null}
 
-      {!state.analysisResponse && !state.rentalResponse && !state.revolvingResponse ? (
+      {!state.analysisResponse && !state.rentalResponse && !state.revolvingResponse && !state.rentalCohortResponse ? (
         <Alert tone="info">
           Run analysis to load live engine results for the {isRevolving ? 'revolving' : isRental ? 'rental' : 'lending'} model.
         </Alert>
       ) : null}
 
+      <div className="sd-results">
+      {!isRental && !isRevolving && !isCohort && state.analysisResponse ? <SegmentFilterPanel /> : null}
+      <div className="sd-results__main">
+      {!isRental && !isRevolving && !isCohort ? <FxRatesBanner /> : null}
       <Tabs items={tabs} value={tab} onChange={setTab} />
 
       {tab === 'summary' && <SummaryTab />}
@@ -2134,7 +2606,7 @@ export function AnalysisSession({
       {tab === 'cohorts' && (isRental ? <RentalCohortsTab /> : <LendingCohortsTab />)}
       {tab === 'ue' && <UnitEconomicsTab />}
       {tab === 'ltv' && <LtvTab />}
-      {tab === 'general' && <GeneralAnalysisTab />}
+      {tab === 'views' && <RentalViewsTab />}
       {tab === 'viz' && <VizTab />}
       {tab === 'ai' && <AiTab />}
       {tab === 'feedback' && <FeedbackTab />}
@@ -2142,14 +2614,23 @@ export function AnalysisSession({
       {tab === 'revPerformance' && <RevolvingPerformanceTab />}
       {tab === 'revLtv' && <RevolvingLtvTab />}
       {tab === 'revUe' && <RevolvingUnitEconomicsTab />}
+      {tab === 'cohSummary' && <CohortSummaryTab />}
+      {tab === 'cohChecks' && <CohortChecksTab />}
+      {tab === 'cohCohorts' && <CohortCohortsTab />}
+      {tab === 'cohUe' && <CohortUeTab />}
+      {tab === 'cohViews' && <CohortViewsTab />}
+      </div>
+      </div>
 
-      <div className="sd-actions" style={{ marginTop: 24, flexWrap: 'wrap' }}>
+      <div className="sd-actions" style={{ marginTop: 24, flexWrap: 'wrap', justifyContent: 'center' }}>
         <Button variant="ghost" onClick={onEditMapping}>
           ← Edit column mapping
         </Button>
         <Button variant="ghost" onClick={onNewSession}>
           + New analysis
         </Button>
+        {isCohort ? null : (
+          <>
         <Button variant="secondary" onClick={onExport} disabled={exporting}>
           {exporting ? 'Exporting…' : 'Export (Excel)'}
         </Button>
@@ -2173,6 +2654,8 @@ export function AnalysisSession({
         <Button variant="ghost" onClick={() => void shareHtml()} disabled={state.shareRunning} title="Download a PDF report: a screenshot of every tab with an explanation of what it shows">
           Download report
         </Button>
+          </>
+        )}
         {state.savedAt ? <span className="sd-muted">Saved.</span> : null}
       </div>
       {state.saveError ? <Alert tone="error">{state.saveError}</Alert> : null}
