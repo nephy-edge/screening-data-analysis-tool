@@ -113,3 +113,181 @@ def test_ue_by_cohort_matches_the_portfolio_formulas_per_cohort():
     assert list(rows.index) == [pd.Timestamp("2024-01-01"), pd.Timestamp("2024-02-01")]
     assert rows.loc["2024-01-01", "margin"] == pytest.approx(ue_jan.margin())
     assert rows.loc["2024-01-01", "lease_tenor_m"] == pytest.approx(ue_jan.lease_tenor_m())
+
+
+def test_rental_ltv_inputs_from_the_request_reach_the_engine():
+    body = m.RentalGeneralInputsBody(
+        extractionDate="2025-01-01",
+        statusMap={"Open": "Open"},
+        minDefaultsPerCohort=3,
+        lossOverride=0.12,
+    )
+    c = m._compute_rental(_tape(["Open", "Open"]), body)
+    assert c["ltv"].gi["min_defaults_per_cohort"] == 3
+    assert c["ltv"].loss_used() == 0.12
+
+
+def test_rental_ltv_asset_type_fx_and_proposed_ltv_reach_the_engine():
+    body = m.RentalGeneralInputsBody(
+        extractionDate="2025-01-01",
+        statusMap={"Open": "Open"},
+        assetType="Car - Non-productive Asset",
+        fxCountry="Kenya",
+        proposedLtv=0.5,
+    )
+    c = m._compute_rental(_tape(["Open", "Open"]), body)
+    ltv = c["ltv"].as_dict()
+    assert ltv["sector_min_loss"] == 0.25
+    assert ltv["fx_deval_used"] > 0
+    assert ltv["ltv_proposed"] == 0.5
+
+
+def test_views_are_in_the_rental_response_and_json_safe():
+    """The Views tab reads RentalResponse.views: monthly series with None (not
+    NaN) for undefined rates, recovery cohorts, product features and DSLP30."""
+    import json
+
+    client = TestClient(m.app, base_url="https://testserver")
+    assert client.post("/api/auth/dummy", json={"email": "a@lendable.io"}).status_code == 200
+    rows = _tape(["Open", "Closed", "Open"])
+    rows = rows.assign(
+        **{c: rows[c].dt.strftime("%Y-%m-%d") for c in ("start_date", "expected_end_date")}
+    )
+    # Set the blanks after to_dict: a None in a pandas string column comes
+    # back out as NaN, which the HTTP client refuses to encode.
+    records = rows.drop(columns="closed_date").to_dict("records")
+    for rec, closed in zip(records, [None, "2024-06-01", None]):  # early close = default
+        rec["closed_date"] = closed
+    r = client.post(
+        "/api/analyse/rental",
+        json={"rows": records, "generalInputs": {"extractionDate": "2025-01-01"}},
+    )
+    assert r.status_code == 200, r.text
+    views = r.json()["views"]
+    assert json.dumps(views)  # no NaN leaked through
+    months = {mo["report_month"][:7]: mo for mo in views["months"]}
+    assert months["2024-01"]["new_asset_count_full"] == 3
+    assert months["2024-01"]["churn_rate_full"] is None
+    assert months["2024-06"]["contracts_defaulted_in_month_full"] == 1
+    assert months["2024-06"]["churn_rate_full"] == pytest.approx(1 / 3)
+    assert views["recovery"][0]["report_month"][:7] == "2024-06"
+    assert views["dslp30"]["available"] is False
+    assert len(views["unavailable"]) == 3
+    panel = views["panel"]
+    assert panel and {"cohort_month", "report_month", "active_assets"} <= set(panel[0])
+    # Asset View drill-down: every contract with an asset id, per asset.
+    body = r.json()
+    contracts = body["assetContracts"]
+    assert json.dumps(contracts)
+    assert len(contracts) == 3
+    assert {c["asset_id"] for c in contracts} == {a["asset_id"] for a in body["assetView"]}
+    assert {"start_date", "status", "total_paid"} <= set(contracts[0])
+
+
+def test_rental_export_has_no_general_analysis_sheet():
+    """The General Analysis tab was removed from the rental app; the export
+    follows the app's tabs, so the sheet is gone too."""
+    import io
+
+    import openpyxl
+
+    client = TestClient(m.app, base_url="https://testserver")
+    assert client.post("/api/auth/dummy", json={"email": "a@lendable.io"}).status_code == 200
+    rows = _tape(["Open", "Closed", "Open"])
+    rows = rows.assign(
+        **{c: rows[c].dt.strftime("%Y-%m-%d") for c in ("start_date", "expected_end_date")}
+    )
+    records = rows.drop(columns="closed_date").to_dict("records")
+    for rec, closed in zip(records, [None, "2024-06-01", None]):
+        rec["closed_date"] = closed
+    r = client.post(
+        "/api/export/rental",
+        json={"rows": records, "generalInputs": {"extractionDate": "2025-01-01"}},
+    )
+    assert r.status_code == 200, r.text
+    wb = openpyxl.load_workbook(io.BytesIO(r.content))
+    assert "General Analysis" not in wb.sheetnames
+    # Sheets mirror the React rental tabs and sub-tabs, in order.
+    expected = [
+        "General Inputs",
+        "Summary",
+        "Data Input",
+        "Asset View",
+        "Checks",
+        "UE Overview",
+        "Repayment Curve",
+        "UE Model",
+        "LTV Analysis",
+        "Views",
+    ]
+    assert [n for n in wb.sheetnames if n in expected] == expected
+    for gone in (
+        "Churn Analysis",
+        "TS Covenants",
+        "Lease Cohorts",
+        "Data Questionnaire",
+        "Unit Economics Analysis",
+        "Cohorts for X or more loans",
+    ):
+        assert gone not in wb.sheetnames
+    cf = wb["UE Model"]
+    assert cf.cell(row=1, column=4).value == "Monthly cash flows (average asset)"
+
+
+def test_money_stored_as_text_is_parsed():
+    """AMPL/Astranova: money cells stored as text with Indian digit grouping
+    ("3,05,01,099") and notes ("Off B/s") crashed apply_fallbacks with
+    "Invalid value ... for dtype float64". They now parse like the lending path."""
+    client = TestClient(m.app, base_url="https://testserver")
+    assert client.post("/api/auth/dummy", json={"email": "a@lendable.io"}).status_code == 200
+    rows = _tape(["Open", "Closed", "Open"])
+    rows = rows.assign(
+        **{c: rows[c].dt.strftime("%Y-%m-%d") for c in ("start_date", "expected_end_date")}
+    )
+    records = rows.drop(columns="closed_date").to_dict("records")
+    for rec, closed in zip(records, [None, "2024-06-01", None]):
+        rec["closed_date"] = closed
+        rec["cost_of_asset"] = "3,05,01,099"
+        rec["monthly_expected_payment"] = "74,301"
+        rec["current_asset_value"] = "Off B/s"
+    r = client.post(
+        "/api/analyse/rental",
+        json={"rows": records, "generalInputs": {"extractionDate": "2025-01-01"}},
+    )
+    assert r.status_code == 200, r.text
+
+
+def test_excel_swapped_dates_reach_data_checks():
+    """An upload mixing day-first text dates with Excel-converted real dates
+    gets a Data Checks warning through the ingest + mapping path."""
+    from datetime import datetime
+
+    raw = _tape(["Open", "Open", "Open"]).astype({"start_date": object})
+    raw["start_date"] = ["25-06-2025", datetime(2026, 11, 4), "30-10-2025"]
+    ingest_id = m._register_ingest(b"", "t.xlsx", df=raw)["ingestId"]
+    client = TestClient(m.app, base_url="https://testserver")
+    assert client.post("/api/auth/dummy", json={"email": "a@lendable.io"}).status_code == 200
+    r = client.post(
+        "/api/analyse/rental",
+        json={
+            "ingest": {"ingestId": ingest_id, "mapping": {c: c for c in raw.columns}},
+            "generalInputs": {"extractionDate": "2026-02-28"},
+        },
+    )
+    assert r.status_code == 200, r.text
+    ids = [c.get("check_id") for c in r.json()["checks"]]
+    assert "excel_swapped_dates" in ids
+    # Data Checks "Fix swapped dates": same upload, flag on -> info note, and
+    # 4 Nov 2026 is read as 11 Apr 2026 (no longer the latest start date).
+    r = client.post(
+        "/api/analyse/rental",
+        json={
+            "ingest": {"ingestId": ingest_id, "mapping": {c: c for c in raw.columns}},
+            "generalInputs": {"extractionDate": "2026-02-28", "fixSwappedDates": True},
+        },
+    )
+    assert r.status_code == 200, r.text
+    swap = [c for c in r.json()["checks"] if c.get("check_id") == "excel_swapped_dates"]
+    assert len(swap) == 1 and swap[0]["level"] == "info" and swap[0]["fixed"]
+    assert "1 date(s)" in swap[0]["message"]
+    assert raw["start_date"][1] == datetime(2026, 11, 4)  # stored upload untouched

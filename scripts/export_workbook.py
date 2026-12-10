@@ -32,8 +32,6 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.properties import PageSetupProperties
 from rental_analysis.data_input import OPTIONAL_COLUMNS, REQUIRED_COLUMNS
-from rental_analysis.data_questionnaire import QUESTIONS
-from rental_analysis.general_analysis import describe as general_analysis
 from template_analysis.data_questionnaire import QUESTIONS as LENDING_QUESTIONS
 from template_analysis.general_analysis import describe as lending_general_analysis
 
@@ -803,13 +801,17 @@ def _build_lending_export_workbook(
                     (
                         "Principal Outstanding",
                         sm.get("principalOutstanding"),
-                        "ASSUMPTION: an estimate, not on the loan tape. The principal still owed on loans that have not yet reached the end of their term, assuming each payment is split pro rata between principal and interest/fees (other companies may allocate payments differently).",
+                        "From the tape's mapped Principal Outstanding column, for loans that have not yet reached the end of their term (a blank balance falls back to the pro-rata estimate)."
+                        if sm.get("principalOutstandingFromTape")
+                        else "ASSUMPTION: an estimate, not on the loan tape. The principal still owed on loans that have not yet reached the end of their term, assuming each payment is split pro rata between principal and interest/fees (other companies may allocate payments differently).",
                         None,
                     ),
                     (
                         "Principal Outstanding",
                         sm.get("principalOutstanding"),
-                        "ASSUMPTION: an estimate, not on the loan tape. Per loan where Reached T+3? is FALSE: Principal - Total Paid x Principal / (Principal + Expected Interest + Expected Fee), floored at 0. Assumes each payment is split pro rata between principal and interest/fees; other companies may allocate payments differently.",
+                        "From the tape's mapped Principal Outstanding column, for loans that have not yet reached the end of their term (a blank balance falls back to the pro-rata estimate)."
+                        if sm.get("principalOutstandingFromTape")
+                        else "ASSUMPTION: an estimate, not on the loan tape. Per loan where Reached T+3? is FALSE: Principal - Total Paid x Principal / (Principal + Expected Interest + Expected Fee), floored at 0. Assumes each payment is split pro rata between principal and interest/fees; other companies may allocate payments differently.",
                         None,
                     ),
                     (
@@ -1070,6 +1072,25 @@ def _build_lending_export_workbook(
             lc_ws = writer.sheets["LTV Calculator"]
             for note in ltv_calculator.get("lossRateFallbackNotes") or []:
                 lc_ws.cell(row=lc_ws.max_row + 1, column=1, value=note)
+            if ltv_calculator.get("byCountry"):
+                lc_ws.cell(
+                    row=lc_ws.max_row + 1,
+                    column=1,
+                    value="Figures are blended across countries, weighted by principal outstanding.",
+                )
+                by_country = pd.DataFrame(
+                    {
+                        c["country"]: {"Weight": c.get("weight"), "Loans": c.get("loans")}
+                        | {
+                            k: v
+                            for k, v in (c.get("result") or {}).items()
+                            if isinstance(v, (int, float)) and not isinstance(v, bool)
+                        }
+                        for c in ltv_calculator["byCountry"]
+                    }
+                )
+                by_country.index.name = "Metric"
+                by_country.to_excel(writer, sheet_name="LTV by Country")
 
         # ---- UE Model (app's lending Unit Economics > UE Model sub-tab) ----
         if ue_model:
@@ -1359,13 +1380,76 @@ def _add_chat_history_sheet(workbook_bytes: bytes, history: list) -> bytes:
     cheap, purely programmatic post-process with no LLM call, so it stays outside that cache
     and only runs when the user actually opts in via the checkbox at download time."""
     wb = load_workbook(io.BytesIO(workbook_bytes))
-    ws = wb.create_sheet("AskAI Chat History")
+    ws = wb.create_sheet("Ask AI")
     ws.append(["Role", "Message"])
     for msg in history:
         ws.append([msg.get("role", ""), msg.get("content", "")])
     out = io.BytesIO()
     wb.save(out)
     return out.getvalue()
+
+
+# Rental Unit Economics -> Overview sub-tab fields; everything else in the UE
+# dict belongs to the UE Model sub-tab.
+UE_OVERVIEW_KEYS = {
+    "avg_original_asset_value",
+    "downpayment_pct",
+    "lease_tenor_m",
+    "monthly_avg_contractual_payment",
+    "avg_total_gbv_leased",
+    "margin",
+    "pvd",
+    "utilisation_rate",
+    "pct_collected_historical",
+    "resale_pct_of_cost",
+    "resale_rate",
+    "pct_collected_estimate",
+    "monthly_observed_repayment",
+    "pct_collected_estimate_ii",
+    "pct_collected_estimate_iii",
+    "historical_pct_collected_on_principal",
+    "pct_collected_source",
+    "avg_days_to_recovery",
+    "n_first_leases_at_term",
+}
+# First column (0-based) of the churn back-up on the rental LTV Analysis sheet.
+CHURN_COL = 12
+
+
+def _write_views_sheet(writer, views):
+    """The React rental Views tab: monthly series, recovery by default month,
+    product features (last 6 months) and DSLP30+ at the extraction date."""
+    if not views:
+        return
+    months = views.get("months")
+    if months is None or len(months) == 0:
+        months = pd.DataFrame({"report_month": []})
+    months.to_excel(writer, sheet_name="Views", startrow=1, index=False)
+    ws = writer.sheets["Views"]
+    ws.cell(row=1, column=1, value="Monthly series")
+    col = len(months.columns) + 2
+    recovery = views.get("recovery")
+    if recovery is not None and len(recovery):
+        ws.cell(row=1, column=col, value="Recovery rate by default month")
+        recovery.to_excel(writer, sheet_name="Views", startrow=1, startcol=col - 1, index=False)
+        col += len(recovery.columns) + 1
+    r = 1
+    ws.cell(row=r, column=col, value="Product features (last 6 months)")
+    for k, v in (views.get("features") or {}).items():
+        r += 1
+        ws.cell(row=r, column=col, value=k)
+        ws.cell(row=r, column=col + 1, value=v)
+    r += 2
+    ws.cell(row=r, column=col, value="% asset value DSLP30+ (extraction date)")
+    for k, v in (views.get("dslp30") or {}).items():
+        r += 1
+        ws.cell(row=r, column=col, value=k)
+        ws.cell(row=r, column=col + 1, value=v)
+    r += 2
+    ws.cell(row=r, column=col, value="Not available from a snapshot tape")
+    for item in views.get("unavailable") or []:
+        r += 1
+        ws.cell(row=r, column=col, value=item)
 
 
 def _build_rental_export_workbook(
@@ -1387,12 +1471,17 @@ def _build_rental_export_workbook(
     summary_metrics=None,
     ltv_asset_analysis=None,
     checks=None,
+    views=None,
+    ue_cohorts=None,
+    cashflows=None,
+    tamper=None,
 ):
-    """Build the Rental & Subscription SC-analysis Excel export, mirroring the
-    workbook's sheet layout (General Inputs, Data Questionnaire, Data Input,
-    Asset View, Unit Economics Analysis + repayment curve, Churn Analysis +
-    residual curve, LTV Analysis, TS Covenants, General Analysis + chart,
-    Lease Cohorts, Cohorts for X or more loans, Custom Charts)."""
+    """Build the Rental & Subscription Excel export. Sheets mirror the React
+    app's rental tabs and sub-tabs, in order: General Inputs (the setup
+    screen), Summary, Data Input, Asset View, Checks, Tamper Checks (Data
+    Checks sub-tabs), UE Overview, Repayment Curve, UE Model (Unit Economics
+    sub-tabs), LTV Analysis (with its MRR and churn back-up), Views, Custom
+    Charts (Custom Visualizations) and Ask AI (added by the caller)."""
     export_col_order = REQUIRED_COLUMNS + OPTIONAL_COLUMNS
     data_input_export = df[export_col_order + [c for c in df.columns if c not in export_col_order]]
 
@@ -1433,23 +1522,28 @@ def _build_rental_export_workbook(
             ),
             (
                 8,
-                "Funding cost (% p.a.)",
+                "Finance cost (% p.a.)",
                 gi.funding_cost_pct,
-                "Lendable cost of funding, applied to asset cost over the useful life",
+                "UE Model: annual interest rate of the Lendable facility",
             ),
             (
                 9,
-                "Direct cost (% p.a.)",
-                gi.direct_cost_pct,
-                "Operating/direct costs as % of asset cost per year",
+                "Variable costs (% of asset cost)",
+                gi.upfront_cost_pct + gi.ongoing_cost_pct + gi.end_cost_pct,
+                "UE Model: upfront + ongoing + end costs over the life of the asset",
             ),
             (
                 10,
                 "FX devaluation (95th %ile, %)",
                 gi.fx_deval_pct,
-                "FX risk used in the asset-value LTV (max 50% discount applied when enabled)",
+                "FX risk typed in (blank = built up from the FX country)",
             ),
-            (11, "FX max 50% discount", gi.fx_discount_50pct, "Guide: max 50% FX discount"),
+            (
+                11,
+                "FX discount (blank = by rating)",
+                gi.fx_discount_pct,
+                "LTV Calculator v3: Green/Orange 50%, Red 25%; analyst value max 50%",
+            ),
             (
                 12,
                 "Debt service due over 180d",
@@ -1463,11 +1557,6 @@ def _build_rental_export_workbook(
                 gs.cell(row=r, column=3, value=val)
             if note:
                 gs.cell(row=r, column=4, value=note)
-
-        q_df = pd.DataFrame([(i, q) for i, q in enumerate(QUESTIONS, 1)], columns=["#", "Question"])
-        q_df.to_excel(writer, sheet_name="Data Questionnaire", index=False)
-
-        _write_data_input_sheet(writer, data_input_export)
 
         if summary_metrics:
             sm = summary_metrics
@@ -1551,15 +1640,15 @@ def _build_rental_export_workbook(
                     ("", None, "", None),
                     ("LTV & UE highlights", None, "", None),
                     (
-                        "Asset LTV (max 95%)",
+                        "Asset LTV",
                         sm.get("assetLtv"),
-                        "min(95%, (recoverability + subscription support) / (1 + FX devaluation)).",
+                        "Resale value / (1 + FX devaluation) x (1 + subscription support). No cap.",
                         None,
                     ),
                     (
-                        "Net UE margin",
+                        "Net UE (product margin)",
                         sm.get("netUeMargin"),
-                        "Engine UE 'net_margin' - net unit-economics margin after costs.",
+                        "UE Model: annualised product margin - cost of finance.",
                         None,
                     ),
                     (
@@ -1601,10 +1690,22 @@ def _build_rental_export_workbook(
                         "=SUM('Data Input'!G:G)",
                     ),
                     (
+                        "Average Monthly Collected",
+                        sm.get("avgMonthlyCollected"),
+                        "Total collected / months from the earliest contract start to the tape as-of date.",
+                        None,
+                    ),
+                    (
                         "Total Cost of Assets",
                         sm.get("totalCostOfAssets"),
                         "SUM('Data Input'!H:H) - total acquisition cost of the assets.",
                         "=SUM('Data Input'!H:H)",
+                    ),
+                    (
+                        "Average Cost per Asset",
+                        sm.get("avgCostPerAsset"),
+                        "Mean cost per unique asset (each asset counted once).",
+                        None,
                     ),
                     (
                         "Downpayment %",
@@ -1645,65 +1746,94 @@ def _build_rental_export_workbook(
                 ],
             )
 
+        # ---- Data Checks tab: Data Input, Asset View, Checks, Tamper Checks ----
+        _write_data_input_sheet(writer, data_input_export)
         av.to_excel(writer, sheet_name="Asset View", index=False)
+        _write_checks_sheet(writer, checks, sheet_name="Checks")
+        if tamper:
+            pd.DataFrame(tamper).to_excel(writer, sheet_name="Tamper Checks", index=False)
 
-        ue_df = pd.DataFrame(list(ue_data.items()), columns=["Metric", "Value"])
-        ue_df.to_excel(writer, sheet_name="Unit Economics Analysis", index=False)
-        ue_ws = writer.sheets["Unit Economics Analysis"]
-        curve_export = curve.dropna(subset=["pct_avg_collection"])
-        if not curve_export.empty:
-            curve_export[["mob", "pct_avg_collection"]].to_excel(
-                writer,
-                sheet_name="Unit Economics Analysis",
-                startrow=len(ue_df) + 2,
-                index=False,
-            )
-            sr = len(ue_df) + 3
-            lr = sr + len(curve_export) - 1
+        # ---- Unit Economics tab: Overview, Repayment Curve, UE Model ----
+        overview = [(k, v) for k, v in ue_data.items() if k in UE_OVERVIEW_KEYS]
+        model = [
+            (k, v)
+            for k, v in ue_data.items()
+            if k not in UE_OVERVIEW_KEYS and not isinstance(v, (list, dict))
+        ]
+        pd.DataFrame(overview, columns=["Metric", "Value"]).to_excel(
+            writer, sheet_name="UE Overview", index=False
+        )
+        if ue_cohorts is not None and not ue_cohorts.empty:
+            per_cohort = ue_cohorts.copy()
+            if cohorts is not None and not cohorts.empty:
+                cols = [
+                    c
+                    for c in ("cohort", "pvd", "churn_rate", "active_leases_in_month")
+                    if c in cohorts.columns
+                ]
+                extra = cohorts[cols].rename(columns={"cohort": "cohort_month"})
+                per_cohort = per_cohort.merge(
+                    extra, left_on="cohort", right_on="cohort_month", how="left"
+                ).drop(columns="cohort_month")
+            per_cohort.to_excel(writer, sheet_name="UE Overview", startcol=4, index=False)
+
+        plotted = curve.reset_index(drop=True)
+        plotted.to_excel(writer, sheet_name="Repayment Curve", index=False)
+        rc_ws = writer.sheets["Repayment Curve"]
+        if "pct_avg_collection" in plotted and plotted["pct_avg_collection"].notna().any():
+            col = list(plotted.columns).index("pct_avg_collection") + 1
+            mob_col = list(plotted.columns).index("mob") + 1
+            last = len(plotted) + 1
             c = LineChart()
-            c.title = "High level repayment curve"
+            c.title = "Repayment curve: average monthly collection by month on book"
             c.y_axis.numFmt = "0.00%"
             c.height, c.width = 14, 24
-            data = Reference(ue_ws, min_col=1, min_row=sr - 1, max_col=2, max_row=lr)
-            cats = Reference(ue_ws, min_col=1, min_row=sr, max_row=lr)
-            c.add_data(data, titles_from_data=True)
-            c.set_categories(cats)
-            ue_ws.add_chart(c, f"D{sr - 1}")
-
-        ca_export = {k: v for k, v in ca_data.items() if k != "residual_curve"}
-        ca_df = pd.DataFrame(list(ca_export.items()), columns=["Metric", "Value"])
-        ca_df.to_excel(writer, sheet_name="Churn Analysis", index=False)
-        ca_ws = writer.sheets["Churn Analysis"]
-        residual = ca_data.get("residual_curve")
-        if residual is not None and not residual.empty:
-            residual.to_excel(
-                writer, sheet_name="Churn Analysis", startrow=len(ca_df) + 2, index=False
+            c.add_data(
+                Reference(rc_ws, min_col=col, min_row=1, max_row=last), titles_from_data=True
             )
-            sr = len(ca_df) + 3
-            lr = sr + len(residual) - 1
-            c = LineChart()
-            c.title = "Expected residual portfolio by month"
-            c.height, c.width = 14, 24
-            data = Reference(ca_ws, min_col=1, min_row=sr - 1, max_col=2, max_row=lr)
-            cats = Reference(ca_ws, min_col=1, min_row=sr, max_row=lr)
-            c.add_data(data, titles_from_data=True)
-            c.set_categories(cats)
-            ca_ws.add_chart(c, f"D{sr - 1}")
+            c.set_categories(Reference(rc_ws, min_col=mob_col, min_row=2, max_row=last))
+            rc_ws.add_chart(c, f"{get_column_letter(len(plotted.columns) + 2)}2")
 
-        ltv_df = pd.DataFrame(list(ltv_data.items()), columns=["Metric", "Value"])
+        pd.DataFrame(model, columns=["Metric", "Value"]).to_excel(
+            writer, sheet_name="UE Model", index=False
+        )
+        if cashflows is not None and not cashflows.empty:
+            md_ws = writer.sheets["UE Model"]
+            md_ws.cell(row=1, column=4, value="Monthly cash flows (average asset)")
+            cashflows.to_excel(writer, sheet_name="UE Model", startrow=1, startcol=3, index=False)
+
+        # Nested outputs (FX steps, matrix, cohort losses) get their own blocks.
+        ltv_df = pd.DataFrame(
+            [(k, v) for k, v in ltv_data.items() if not isinstance(v, (dict, list))],
+            columns=["Metric", "Value"],
+        )
         ltv_df.to_excel(writer, sheet_name="LTV Analysis", index=False)
         ltv_ws = writer.sheets["LTV Analysis"]
+        # Suggested-LTV matrix (same layout as the app and the lending tab).
+        mcol = 6
+        ltv_ws.cell(row=1, column=mcol, value="Suggested LTV")
+        heads = [
+            ("Scenario", "scenario"),
+            ("FX deval", "fx_deval"),
+            ("Advance on asset value", "advance_asset_value"),
+            ("LTV with future cash flows", "ltv_with_cash_flows"),
+        ]
+        for j, (h, _) in enumerate(heads):
+            ltv_ws.cell(row=2, column=mcol + j, value=h)
+        for i, m in enumerate(ltv_data.get("ltv_matrix") or []):
+            for j, (_, k) in enumerate(heads):
+                ltv_ws.cell(row=3 + i, column=mcol + j, value=m.get(k))
         # The app's rental LTV tab shows the Asset-value LTV waterfall below the
         # flat metric list. Append it, with Asset LTV written as a live formula
         # over the three waterfall inputs so the reader can see the arithmetic
-        # (the app states: LTV = min(95%, (recoverability + support) / (1 + FX))).
+        # (the app states: LTV = resale / (1 + FX) x (1 + support), no cap).
         waterfall_start = len(ltv_df) + 3
         ltv_ws.cell(row=waterfall_start, column=1, value="Asset-value LTV waterfall (Guide)")
         waterfall = [
             (
-                "Recoverability (95th %ile)",
-                ltv_data.get("recoverability_pctile_95"),
-                "95th-percentile recovery value on defaulted assets.",
+                "Expected resale value",
+                ltv_data.get("expected_resale_value"),
+                "1 - max(sector min, (95th %ile cohort loss + adjustment) x 1.7).",
             ),
             (
                 "Subscription support",
@@ -1722,19 +1852,19 @@ def _build_rental_export_workbook(
             ltv_ws.cell(row=r, column=1, value=label)
             ltv_ws.cell(row=r, column=2, value=value)
             ltv_ws.cell(row=r, column=3, value=note)
-            if label.startswith("Recoverability"):
+            if label.startswith("Expected resale"):
                 rec_row = r
             elif label.startswith("Subscription"):
                 sup_row = r
             elif label.startswith("FX devaluation"):
                 fx_row = r
             r += 1
-        ltv_ws.cell(row=r, column=1, value="Asset LTV (max 95%)")
+        ltv_ws.cell(row=r, column=1, value="Asset LTV")
         # Only a live formula when all three inputs are actually present - a
         # blank cell would be read as 0 by Excel, silently producing a wrong
         # (too low) LTV rather than the honest engine value.
         _wf_inputs = (
-            ltv_data.get("recoverability_pctile_95"),
+            ltv_data.get("expected_resale_value"),
             ltv_data.get("subscription_support"),
             ltv_data.get("fx_deval_used"),
         )
@@ -1742,44 +1872,85 @@ def _build_rental_export_workbook(
             ltv_ws.cell(
                 row=r,
                 column=2,
-                value=f"=MIN(0.95,(B{rec_row}+B{sup_row})/(1+B{fx_row}))",
+                value=f"=B{rec_row}/(1+B{fx_row})*(1+B{sup_row})",
             )
         else:
             ltv_ws.cell(row=r, column=2, value=ltv_data.get("ltv_asset_value"))
         ltv_ws.cell(
             row=r,
             column=3,
-            value="= min(95%, (recoverability + subscription support) / (1 + FX devaluation)).",
+            value="= resale value / (1 + FX devaluation) x (1 + subscription support). No cap.",
         )
+        for label, value, note in (
+            (
+                "FX build-up (before discount)",
+                ltv_data.get("fx_build_up"),
+                f"Over the {ltv_data.get('fx_tenor_bucket')}m tenor bucket ({ltv_data.get('fx_tenor_basis')}).",
+            ),
+            ("FX discount", ltv_data.get("fx_discount"), str(ltv_data.get("fx_discount_source"))),
+            (
+                "Roll risk",
+                ltv_data.get("roll_risk"),
+                ltv_data.get("roll_risk_note") or "Deal's own FX rating and tenor.",
+            ),
+        ):
+            r += 1
+            ltv_ws.cell(row=r, column=1, value=label)
+            ltv_ws.cell(row=r, column=2, value=value)
+            ltv_ws.cell(row=r, column=3, value=note)
 
-        ts_df = pd.DataFrame(list(ts.items()), columns=["Metric", "Value"])
-        ts_df.to_excel(writer, sheet_name="TS Covenants", index=False)
-
-        # ---- Data Checks (app's Data Checks tab) ----
-        _write_checks_sheet(writer, checks)
-
-        # rental_analysis.general_analysis.describe() returns {"Rows", "Columns"}
-        # (two counts), not the lending version's {"shape", "columns"} - reading
-        # 'shape' here raised KeyError on every rental export. Write whatever
-        # keys describe() actually returns so the two can't drift apart again.
-        ga_summary = general_analysis(df)
-        ga_df = pd.DataFrame(list(ga_summary.items()), columns=["Property", "Value"])
-        ga_df.to_excel(writer, sheet_name="General Analysis", index=False)
-        ga_ws = writer.sheets["General Analysis"]
-        orig_source = cohorts[["cohort", "value_of_leases"]].dropna()
-        if not orig_source.empty:
-            orig_source.to_excel(writer, sheet_name="General Analysis", startrow=4, index=False)
-            c = BarChart()
-            c.title = "New lease value per month"
+        # MRR and churn back-up, right of the LTV blocks (the React LTV tab's
+        # Subscription (MRR) Backup).
+        ltv_ws.cell(row=1, column=CHURN_COL + 1, value="Subscription (MRR) back-up: churn")
+        ca_export = {k: v for k, v in ca_data.items() if k != "residual_curve"}
+        ca_df = pd.DataFrame(list(ca_export.items()), columns=["Metric", "Value"])
+        ca_df.to_excel(
+            writer, sheet_name="LTV Analysis", startrow=1, startcol=CHURN_COL, index=False
+        )
+        ca_ws = writer.sheets["LTV Analysis"]
+        # Active contracts per month (the churn denominator), to the right of
+        # the metrics and the residual chart.
+        if cohorts is not None and not cohorts.empty:
+            per_month = cohorts[
+                ["cohort", "active_leases_in_month", "defaulted_leases_in_month", "churn_rate"]
+            ].rename(
+                columns={
+                    "cohort": "Month",
+                    "active_leases_in_month": "Active contracts",
+                    "defaulted_leases_in_month": "Stopped in month",
+                    "churn_rate": "Churn",
+                }
+            )
+            per_month.to_excel(
+                writer, sheet_name="LTV Analysis", startrow=1, startcol=CHURN_COL + 3, index=False
+            )
+            for r in range(3, len(per_month) + 3):
+                ca_ws.cell(row=r, column=CHURN_COL + 4).number_format = "mmm yy"
+                ca_ws.cell(row=r, column=CHURN_COL + 7).number_format = "0.00%"
+        residual = ca_data.get("residual_curve")
+        if residual is not None and not residual.empty:
+            residual.to_excel(
+                writer,
+                sheet_name="LTV Analysis",
+                startrow=len(ca_df) + 3,
+                startcol=CHURN_COL,
+                index=False,
+            )
+            sr = len(ca_df) + 4
+            lr = sr + len(residual) - 1
+            c = LineChart()
+            c.title = "Expected residual portfolio by month"
             c.height, c.width = 14, 24
-            data = Reference(ga_ws, min_col=1, min_row=5, max_col=2, max_row=4 + len(orig_source))
-            cats = Reference(ga_ws, min_col=1, min_row=6, max_row=4 + len(orig_source))
+            data = Reference(
+                ca_ws, min_col=CHURN_COL + 1, min_row=sr - 1, max_col=CHURN_COL + 2, max_row=lr
+            )
+            cats = Reference(ca_ws, min_col=CHURN_COL + 1, min_row=sr, max_row=lr)
             c.add_data(data, titles_from_data=True)
             c.set_categories(cats)
-            ga_ws.add_chart(c, "D6")
+            ca_ws.add_chart(c, f"{get_column_letter(CHURN_COL + 12)}{sr - 1}")
 
-        cohorts.to_excel(writer, sheet_name="Lease Cohorts", index=False)
-        filtered.to_excel(writer, sheet_name="Cohorts for X or more loans", index=False)
+        # ---- Views tab ----
+        _write_views_sheet(writer, views)
 
         _write_custom_charts_sheet(writer, export_charts)
 
@@ -1801,9 +1972,16 @@ def _build_rental_export_workbook(
                     "closed_label": gi.closed_label,
                     "paidoff_label": gi.paidoff_label,
                     "funding_cost_pct": gi.funding_cost_pct,
-                    "direct_cost_pct": gi.direct_cost_pct,
+                    "facility_fee_pct": gi.facility_fee_pct,
+                    "hedge_cost_pct": gi.hedge_cost_pct,
+                    "upfront_cost_pct": gi.upfront_cost_pct,
+                    "ongoing_cost_pct": gi.ongoing_cost_pct,
+                    "end_cost_pct": gi.end_cost_pct,
                     "fx_deval_pct": gi.fx_deval_pct,
-                    "fx_discount_50pct": gi.fx_discount_50pct,
+                    "fx_discount_pct": gi.fx_discount_pct,
+                    "fx_tenor_basis": gi.fx_tenor_basis,
+                    "mrr_over_cost_override": gi.mrr_over_cost_override,
+                    "mrr_multiplier_override": gi.mrr_multiplier_override,
                     "debt_service_180d": gi.debt_service_180d,
                 },
                 "exclude_rule": exclude_rule,

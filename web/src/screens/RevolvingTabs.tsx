@@ -1059,7 +1059,7 @@ export function RevolvingLtvTab() {
                 value: fmtPct(response.greenLoss),
                 help: `Stress percentile of the ${res.performance.lossRateBasis} monthly loss rate over ${res.performance.lossRateMonths} in-sample months (the Outputs 95th %ile), pulled from this analysis - or, when that's n/a, the Min Sector Loss Rate used as a fallback (see the note above).`,
               },
-              { label: 'Stress Loss', value: fmtPct(result.stress_loss_rate), help: `Loss rate multiplied by the credit stress factor (${result.credit_stress_factor}x).` },
+              { label: 'Stress Loss', value: fmtPct(result.stress_loss_rate), help: `Loss rate multiplied by the credit stress factor (${Number(result.credit_stress_factor).toFixed(1)}x).` },
               { label: 'Min Sector Loss Rate', value: fmtPct(result.minimum_stress_loss), help: 'Sector-minimum stress loss floor for the selected segmentation and data source.' },
               { label: 'Selected Stress Loss', value: fmtPct(result.selected_stress_loss), help: 'Max(stress loss rate, minimum stress loss floor).' },
             ]}

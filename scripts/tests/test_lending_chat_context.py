@@ -21,6 +21,7 @@ def _rows():
             rows.append(
                 {
                     "Loan ID": f"LN{month}-{i}",
+                    "Currency": "USD",
                     "Disbursement Date": f"{month}-05",
                     "Expected Completion Date": f"{month}-05".replace("2024", "2025"),
                     "Principal Value": 1000.0,

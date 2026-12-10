@@ -78,7 +78,14 @@ def run(contract_csv_path):
             print(f"  {k}: {v}")
     print()
 
-    ue = UeAnalysis(df, av, curve, gi.as_calc_dict(), churn)
+    ue = UeAnalysis(
+        df,
+        av,
+        curve,
+        gi.as_calc_dict(),
+        churn,
+        resale_rate=LtvAnalysis(df, churn, gi.as_calc_dict(), av).expected_resale_value(),
+    )
     print("=" * 60)
     print("UNIT ECONOMICS ANALYSIS")
     print("=" * 60)

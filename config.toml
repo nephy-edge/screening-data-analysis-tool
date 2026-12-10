@@ -120,6 +120,9 @@ Return JSON only: {"headline": "...", "findings": ["..."], "risks": ["..."]}
 api_url = "https://open.er-api.com/v6/latest/USD"
 cache_ttl_seconds = 3600
 request_timeout_seconds = 15
+# Daily FX history for Lending (CURRENCY_TYPE, DATE, USD = local units per 1 USD).
+# Its database must be in ALLOWED_SCHEMAS (scripts/warehouse.py).
+history_table = "MAESTRO_PRD_INT.MISC.CURRENCY"
 
 [general_inputs_defaults]
 days_after_term = 90
@@ -137,6 +140,10 @@ hedge_cost_pct = 3.0
 [credit_stress]
 fx_stress_factor = 1.2
 credit_stress_factor = 1.7
+
+# Rental & Subscription, aggregate cohort / monthly data.
+[rental_cohort_defaults]
+projection_window_months = 3     # past the last observed month, collections per asset run at the average of this many latest months
 
 # Revolving Lending (RCL) model - General Inputs defaults, from
 # rcl_rollrate_ecl_3.xlsx ('Roll Rate ECL' B5:B8, 'Loss Rate LTV' B9:B12) and
@@ -221,6 +228,10 @@ feedback_tab = "Feedback"
 "Term (days)" = ["term (days)", "term", "tenor", "tenor (days)", "loan term", "term in days", "loan tenor"]
 "Payment per Period" = ["payment per period", "payment", "installment", "instalment", "monthly payment", "periodic payment"]
 "Payment Frequency" = ["payment frequency", "frequency", "payment terms", "repayment frequency"]
+"Currency" = ["currency", "currency type", "currency_type", "ccy", "currency code", "loan currency"]
+"Country" = ["country", "country code", "country name", "market"]
+"Product" = ["product", "product type", "product name", "loan product"]
+"Principal Outstanding" = ["principal outstanding", "outstanding principal", "principal balance", "outstanding principal balance"]
 
 [field_aliases.revolving]
 # Header aliases for AI-free auto-mapping on the mapping screen.
@@ -238,3 +249,76 @@ feedback_tab = "Feedback"
 [field_aliases.rental]
 # No aliases defined yet for the Rental & Subscription model - add entries
 # here (e.g. "contract_id" = ["contract id", "contract no"]) as needed.
+
+# Tape country code (ISO 3166 alpha-2 / alpha-3) -> LTV Calculator country
+# name, for the Lending LTV tab's per-country view. Names that already match
+# the calculator (e.g. "Malaysia") need no entry.
+[ltv_country_codes]
+GH = "Ghana"
+GHA = "Ghana"
+KE = "Kenya"
+KEN = "Kenya"
+NG = "Nigeria"
+NGA = "Nigeria"
+ZA = "South Africa"
+ZAF = "South Africa"
+ID = "Indonesia"
+IDN = "Indonesia"
+PH = "Philippines"
+PHL = "Philippines"
+VN = "Vietnam"
+VNM = "Vietnam"
+UG = "Uganda"
+UGA = "Uganda"
+ZM = "Zambia"
+ZMB = "Zambia"
+SN = "Senegal"
+SEN = "Senegal"
+MM = "Myanmar"
+MMR = "Myanmar"
+SG = "Singapore"
+SGP = "Singapore"
+MX = "Mexico"
+MEX = "Mexico"
+IN = "India"
+IND = "India"
+EG = "Egypt"
+EGY = "Egypt"
+TH = "Thailand"
+THA = "Thailand"
+MY = "Malaysia"
+MYS = "Malaysia"
+PK = "Pakistan"
+PAK = "Pakistan"
+BD = "Bangladesh"
+BGD = "Bangladesh"
+KH = "Cambodia"
+KHM = "Cambodia"
+CO = "Colombia"
+COL = "Colombia"
+PE = "Peru"
+PER = "Peru"
+BR = "Brazil"
+BRA = "Brazil"
+MZ = "Mozambique"
+MOZ = "Mozambique"
+TZ = "Tanzania"
+TZA = "Tanzania"
+BJ = "Benin"
+BEN = "Benin"
+TG = "Togo"
+TGO = "Togo"
+RW = "Rwanda"
+RWA = "Rwanda"
+UZ = "Uzbekistan"
+UZB = "Uzbekistan"
+MN = "Mongolia"
+MNG = "Mongolia"
+AE = "United Arab Emirates"
+ARE = "United Arab Emirates"
+UAE = "United Arab Emirates"
+GB = "United Kingdom"
+GBR = "United Kingdom"
+UK = "United Kingdom"
+SA = "Saudi Arabia"
+SAU = "Saudi Arabia"

@@ -5,6 +5,7 @@ import type { MappingField } from '../state/types';
 // engine DataFrame from these exact keys, so they must match 1:1.
 export const TEMPLATE_FIELDS: MappingField[] = [
   { key: 'Loan ID', label: 'Loan ID', required: true, description: 'Unique loan/account identifier' },
+  { key: 'Currency', label: 'Currency', required: true, description: 'Currency code per loan (e.g. KES) - pick a column or type one code for the whole tape. Converted to USD.' },
   { key: 'Disbursement Date', label: 'Disbursement Date', required: true, description: 'Date principal was lent' },
   { key: 'Expected Completion Date', label: 'Expected Completion Date', required: true, description: 'Scheduled maturity date' },
   { key: 'Principal Value', label: 'Principal Value', required: true, description: 'Original principal amount lent' },
@@ -16,6 +17,9 @@ export const TEMPLATE_FIELDS: MappingField[] = [
   { key: 'Loan Status', label: 'Loan Status', required: false, description: 'Current status of the loan' },
   { key: 'Days Late', label: 'Days Late', required: false, description: 'Days past due' },
   { key: 'Term (days)', label: 'Term (days)', required: false, description: 'Loan term in days (overrides completion-date-derived tenor)' },
+  { key: 'Country', label: 'Country', required: false, description: 'Country of the loan' },
+  { key: 'Product', label: 'Product', required: false, description: 'Loan product name or type' },
+  { key: 'Principal Outstanding', label: 'Principal Outstanding', required: false, description: "Principal still owed per loan, from the lender's books. If mapped, used instead of the pro-rata estimate." },
 ];
 
 export const RENTAL_TEMPLATE_FIELDS: MappingField[] = [
@@ -97,3 +101,15 @@ export const DEMO_FILE = {
     ['LN-0004', '2023-04-11', 'ACTIVE', '600.00', '16.5', '9'],
   ],
 };
+
+// Rental & Subscription, Aggregate cohort / monthly data: one row per cohort
+// month x report month (rental_and_subscription/rental_cohort/engine.py).
+export const RENTAL_COHORT_FIELDS: MappingField[] = [
+  { key: 'cohort_month', label: 'Cohort Month', required: true, description: 'Month the cohort of assets started (e.g. 2024-01)' },
+  { key: 'report_month', label: 'Report Month', required: true, description: 'Month the figures relate to' },
+  { key: 'active_assets', label: 'Active Assets', required: true, description: "Cohort's assets active at the report month" },
+  { key: 'amount_collected', label: 'Amount Collected', required: true, description: 'Cash collected from the cohort in the report month' },
+  { key: 'written_off_assets', label: 'Written-off Assets', required: false, description: 'Assets written off in the report month (not a running total)' },
+  { key: 'active_customers', label: 'Active Customers', required: false, description: 'Customers active at the report month' },
+  { key: 'assets_originated', label: 'Assets Originated', required: false, description: 'Cohort size; if blank, active assets in the first report month' },
+];

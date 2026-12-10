@@ -50,9 +50,20 @@ def lending_summary_metrics(
     if gbv_df.empty:
         principal_outstanding = None
     else:
-        owed = gbv_df["Principal Value"] + gbv_df["Expected Interest"] + gbv_df["Expected Fee"]
+        # A blank interest/fee counts as 0 (as in the column sums above), so a
+        # loan with no fee still counts instead of dropping out as NaN.
+        owed = (
+            gbv_df["Principal Value"]
+            + gbv_df["Expected Interest"].fillna(0)
+            + gbv_df["Expected Fee"].fillna(0)
+        )
         repaid = gbv_df["Total Paid"] * gbv_df["Principal Value"] / owed
-        principal_outstanding = (gbv_df["Principal Value"] - repaid).clip(lower=0).sum()
+        per_loan = (gbv_df["Principal Value"] - repaid).clip(lower=0)
+        # A mapped "Principal Outstanding" column (the lender's own balance)
+        # replaces the estimate loan by loan; blanks fall back to it.
+        if "Principal Outstanding" in gbv_df.columns:
+            per_loan = gbv_df["Principal Outstanding"].clip(lower=0).fillna(per_loan)
+        principal_outstanding = per_loan.sum()
 
     matured = df[df["Reached T+3?"]]
     matured_paid = matured["Total Paid"].sum()
@@ -84,6 +95,7 @@ def lending_summary_metrics(
         "dataUpTo": str(df["Disbursement Date"].max().date()),
         "outstandingGbv": outstanding_gbv,
         "principalOutstanding": principal_outstanding,
+        "principalOutstandingFromTape": "Principal Outstanding" in df.columns,
         "lossRate": ue_data["Average Loss"],
         "pctile95LossRate": ltv_data["95th Percentile Losses"],
         "productInterestRate": ue_data["Average Interest %"],
@@ -118,6 +130,25 @@ def rental_summary_metrics(
     open_contracts = int((df["status_mapping"] == gi.open_label).sum())
     mrr = ltv_data["mrr"]
 
+    total_collected = df["total_paid"].sum()
+    total_cost = df["cost_of_asset"].sum()
+    # Mean acquisition cost per unique asset - each asset's cost counted once,
+    # so a re-leased asset is not double counted. "Total Cost of Assets" above
+    # is the per-contract cost-column sum, so the two differ on tapes with
+    # re-leases; this one is the true per-asset average.
+    avg_cost_per_asset = (
+        av["asset_cost"].mean() if len(av) and "asset_cost" in av.columns else float("nan")
+    )
+    # Months of book history, the same window as the snapshot's Date Range row
+    # (earliest contract start to the tape as-of date). 30.4375 = mean month,
+    # as in lending_summary_metrics above.
+    start = df["start_date"].min()
+    months_of_history = (
+        (pd.Timestamp(gi.extraction_date) - start).days / 30.4375
+        if pd.notna(start)
+        else float("nan")
+    )
+
     return {
         # Headline metrics
         # Last contract start in the tape, as Lending's dataUpTo; dateRangeEnd
@@ -145,9 +176,18 @@ def rental_summary_metrics(
         # As-of date, not the last contract start - see the lending note above.
         "dateRangeEnd": str(pd.Timestamp(gi.extraction_date).date()),
         "contractRecords": int(len(df)),
+        # Asset records (rows carrying an asset_id), with uniqueAssets below
+        # the distinct count - the snapshot shows them as "total(unique)".
+        "assetRecords": int(df["asset_id"].notna().sum()),
         "uniqueAssets": int(len(av)),
-        "totalCollected": df["total_paid"].sum(),
-        "totalCostOfAssets": df["cost_of_asset"].sum(),
+        "totalCollected": total_collected,
+        "totalCostOfAssets": total_cost,
+        "avgCostPerAsset": (float(avg_cost_per_asset) if pd.notna(avg_cost_per_asset) else None),
+        # Total collected over the book's age - the average monthly collection
+        # rate implied by the Date Range window.
+        "avgMonthlyCollected": (
+            total_collected / months_of_history if months_of_history > 0 else None
+        ),
         "downpaymentPct": ue_data["downpayment_pct"],
         "leaseTenorM": ue_data["lease_tenor_m"],
         "margin": ue_data["margin"],

@@ -26,7 +26,9 @@ export function Sidebar({ open, onClose, onResumed }: SidebarProps) {
     if (!open || !state.auth.user) return;
     listProfiles()
       .then(setProfiles)
-      .catch(() => setProfilesError('Could not load your saved runs.'));
+      .catch((err) =>
+        setProfilesError(err instanceof Error ? err.message : 'Could not load your saved runs.'),
+      );
   }, [open, state.auth.user]);
 
   const resume = async (sessionId: string) => {

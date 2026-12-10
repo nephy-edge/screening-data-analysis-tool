@@ -6,7 +6,9 @@ import pandas as pd
 
 
 def build_repayment_curve(av, gi):
-    max_mob = int(gi["useful_life_years"] * 12)
+    # At least MOB 41 so the 36-month Collection on Cost window (36..41) exists
+    # whatever the useful life setting.
+    max_mob = max(int(gi["useful_life_years"] * 12), 41)
     rows = []
     # Inclusive of max_mob itself - ts_covenants.py looks up fixed MOB points
     # (6/12/24) that must be reachable even for short-life assets where

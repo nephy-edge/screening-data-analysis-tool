@@ -25,11 +25,14 @@ import {
   type WhatIf,
   type DataGrid,
   type RevolvingAnalyseInput,
+  type RentalCohortInputs,
+  type RentalCohortResponse,
   fetchDataGrid as fetchDataGridApi,
 } from '../api/engine';
 import { aggregateChartData } from '../lib/chartAggregate';
 import { friendlyError } from '../lib/friendlyError';
 import type { AnalysisResult, ColumnMapping, GeneralInputs, ModelKey } from './types';
+import { RENTAL_UE_DEFAULTS } from './types';
 
 export interface RawFile {
   name: string;
@@ -69,8 +72,16 @@ export interface LtvCalcInputs {
   includeUnfinished: boolean;
 }
 
+export type RentalFormat = 'contract' | 'asset' | 'monthly' | 'cohort';
+
 export interface AppState {
   modelKey: ModelKey;
+  /** Rental & Subscription data shape (Data input screen). Per contract is
+   * the full rental model; cohort runs RentalCohortFlow. */
+  rentalFormat: RentalFormat;
+  /** Aggregate cohort / monthly format: General Inputs and the last result. */
+  rentalCohortInputs: RentalCohortInputs;
+  rentalCohortResponse: RentalCohortResponse | null;
   auth: { user: string | null; gdrive: boolean };
   file: RawFile | null;
   /** Optional free-text notes about the dataset (product, currency, what
@@ -117,6 +128,9 @@ export interface AppState {
    * restrict the analysis to. null means every cohort (the default,
    * matching today's behaviour before this existed). */
   selectedCohorts: string[] | null;
+  /** Summary tab filter (Lending): {Country|Product: values to keep}; a
+   * missing key keeps every value. Filters the whole analysis. */
+  segmentFilter: Record<string, string[]>;
   ltvInputs: LtvCalcInputs;
   /** Lending UE Model sub-tab assumptions, in the store for the same reason
    * as ltvInputs and so Ask AI can quote the figures on screen. null means
@@ -140,6 +154,9 @@ type Action =
   | { type: 'revolvingDone'; payload: RevolvingResponse }
   | { type: 'analysisFail'; error: string }
   | { type: 'toggleModel'; modelKey: ModelKey }
+  | { type: 'setRentalFormat'; format: RentalFormat }
+  | { type: 'setRentalCohortInputs'; inputs: Partial<RentalCohortInputs> }
+  | { type: 'rentalCohortDone'; payload: RentalCohortResponse }
   | { type: 'chatStart'; question: string }
   | { type: 'chatDone'; answer: string; whatif?: WhatIf | null }
   | { type: 'chatFail'; error: string }
@@ -155,6 +172,7 @@ type Action =
   | { type: 'shareFail'; error: string }
   | { type: 'setDedupe'; value: boolean }
   | { type: 'setSelectedCohorts'; cohorts: string[] | null }
+  | { type: 'setSegmentFilter'; filter: Record<string, string[]> }
   | { type: 'setLtvInputs'; inputs: Partial<LtvCalcInputs> }
   | { type: 'setUeModelInputs'; inputs: UeModelAssumptions | null };
 
@@ -162,6 +180,18 @@ const today = new Date().toISOString().slice(0, 10);
 
 const initialState: AppState = {
   modelKey: 'lending',
+  rentalFormat: 'contract',
+  rentalCohortInputs: {
+    assetCost: 0,
+    usefulLifeMonths: 0,
+    charge: 0,
+    chargePeriod: 'month',
+    deposit: 0,
+    collectionsIncludeDeposit: true,
+    opexPerActiveAsset: 0,
+    variableCostPct: 0,
+  },
+  rentalCohortResponse: null,
   auth: { user: null, gdrive: false },
   file: null,
   analysisContext: '',
@@ -174,6 +204,7 @@ const initialState: AppState = {
     daysAfterTerm: 90,
     minLoansPerCohort: 10,
     currency: 'USD',
+    fxBasis: 'as_of',
     ltvCohortFrom: '',
     ltvCohortTo: '',
   },
@@ -197,6 +228,7 @@ const initialState: AppState = {
   shareUrl: null,
   dedupeActive: false,
   selectedCohorts: null,
+  segmentFilter: {},
   ltvInputs: {
     dataSource: 'Observed',
     country: 'Ghana',
@@ -225,6 +257,7 @@ function reducer(state: AppState, action: Action): AppState {
       return {
         ...state,
         file: action.file,
+        rentalCohortResponse: null,
         sessionId: action.file ? crypto.randomUUID() : null,
         dealLabel: action.file?.name ?? null,
         mappings: [],
@@ -235,6 +268,7 @@ function reducer(state: AppState, action: Action): AppState {
         shareError: null,
         dedupeActive: false,
         selectedCohorts: null,
+        segmentFilter: {},
         // A new file (or sheet) is a different dataset: the previous run's
         // results, chat and charts describe something else. The AI context
         // notes/docs stay - they're typed on the same screen as the upload.
@@ -320,6 +354,7 @@ function reducer(state: AppState, action: Action): AppState {
         shareError: null,
         dedupeActive: (view.dedupeActive as boolean | undefined) ?? false,
         selectedCohorts: (view.selectedCohorts as string[] | null | undefined) ?? null,
+        segmentFilter: (view.segmentFilter as Record<string, string[]> | undefined) ?? {},
         ltvInputs: { ...initialState.ltvInputs, ...(view.ltvInputs as Partial<LtvCalcInputs> | undefined) },
         ueModelInputs: (view.ueModelInputs as UeModelAssumptions | null | undefined) ?? null,
       };
@@ -340,6 +375,8 @@ function reducer(state: AppState, action: Action): AppState {
       return { ...state, dedupeActive: action.value };
     case 'setSelectedCohorts':
       return { ...state, selectedCohorts: action.cohorts };
+    case 'setSegmentFilter':
+      return { ...state, segmentFilter: action.filter };
     case 'setLtvInputs':
       return { ...state, ltvInputs: { ...state.ltvInputs, ...action.inputs } };
     case 'setUeModelInputs':
@@ -412,11 +449,21 @@ function reducer(state: AppState, action: Action): AppState {
           ...state.generalInputs,
           daysAfterTerm: action.modelKey === 'rental' ? 0 : 90,
           minLoansPerCohort: action.modelKey === 'rental' ? 20 : 10,
+          // Rental: blank = the latest start date (SC template "Date of
+          // extraction: defaults to most recent disbursement date"); today's
+          // date would age every asset by the gap since the tape was cut.
+          extractionDate: action.modelKey === 'rental' ? '' : today,
         },
         chatHistory: [],
         chatError: null,
         customCharts: [],
       };
+    case 'setRentalFormat':
+      return { ...state, rentalFormat: action.format, rentalCohortResponse: null };
+    case 'setRentalCohortInputs':
+      return { ...state, rentalCohortInputs: { ...state.rentalCohortInputs, ...action.inputs } };
+    case 'rentalCohortDone':
+      return { ...state, analysisRunning: false, analysisError: null, rentalCohortResponse: action.payload };
     case 'addChartCard':
       return { ...state, customCharts: [...state.customCharts, action.card] };
     case 'updateChartCard':
@@ -452,7 +499,11 @@ interface AppStoreValue {
   state: AppState;
   dispatch: React.Dispatch<Action>;
   /** Resolves true when the run succeeded (failures land in analysisError). */
-  analyse: (dedupeById?: boolean, selectedCohortsOverride?: string[] | null) => Promise<boolean>;
+  analyse: (
+    dedupeById?: boolean,
+    selectedCohortsOverride?: string[] | null,
+    segmentFilterOverride?: Record<string, string[]>,
+  ) => Promise<boolean>;
   exportWorkbook: () => Promise<void>;
   askAiQuestion: (question: string) => Promise<void>;
   saveSession: (label: string) => Promise<void>;
@@ -484,6 +535,7 @@ export function getChartDataSources(state: AppState): Record<string, Array<Recor
     return {
       Cohorts: state.rentalResponse?.cohortRows ?? [],
       'Asset View': state.rentalResponse?.assetView ?? [],
+      'Monthly Views': (state.rentalResponse?.views?.months ?? []).map((m) => ({ ...m })),
     };
   }
   return {
@@ -546,12 +598,25 @@ export function AppProvider({ children }: { children: ReactNode }) {
         daysAfterTerm: gi.daysAfterTerm,
         monthsSinceDefault: 3,
         minLoansPerCohort: gi.minLoansPerCohort,
-        usefulLifeYears: 3,
+        usefulLifeYears: gi.rentalUsefulLifeYears ?? 3,
         churnStressMultiplier: 1.7,
-        fundingCostPct: 0.13,
-        directCostPct: 0.02,
-        fxDevalPct: null,
-        fxDiscount50pct: true,
+        ...RENTAL_UE_DEFAULTS,
+        ...gi.rentalUe,
+        fxDevalPct: gi.rentalLtv?.fxDevalPct ?? null,
+        fxDiscountPct: gi.rentalLtv?.fxDiscountPct ?? null,
+        fxTenorBasis: gi.rentalLtv?.fxTenorBasis ?? 'guide_24m',
+        mrrOverCostOverride: gi.rentalLtv?.mrrOverCostOverride ?? null,
+        mrrMultiplierOverride: gi.rentalLtv?.mrrMultiplierOverride ?? null,
+        lossOverride: gi.rentalLossOverride ?? null,
+        minDefaultsPerCohort: gi.rentalMinDefaults ?? 10,
+        assetType: gi.rentalLtv?.assetType ?? null,
+        fxCountry: gi.rentalLtv?.fxCountry ?? null,
+        fxRiskRating: gi.rentalLtv?.fxRiskRating ?? 'Orange',
+        fxHedgeRate: gi.rentalLtv?.fxHedgeRate ?? 0,
+        fxHedgeType: gi.rentalLtv?.fxHedgeType ?? 'Roll',
+        proposedLtv: gi.rentalLtv?.proposedLtv ?? null,
+        depreciationBasis: gi.rentalDepreciationBasis ?? 'first_lease',
+        fixSwappedDates: gi.rentalFixSwappedDates ?? false,
         debtService180d: null,
         currency: gi.currency,
         statusMap: gi.statusMap ?? null,
@@ -565,9 +630,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       extractionDate: state.generalInputs.extractionDate,
       daysAfterTerm: state.generalInputs.daysAfterTerm,
       minLoansPerCohort: state.generalInputs.minLoansPerCohort,
-      currency: state.generalInputs.currency,
-      ltvCohortFrom: state.generalInputs.ltvCohortFrom || null,
-      ltvCohortTo: state.generalInputs.ltvCohortTo || null,
+      fxBasis: state.generalInputs.fxBasis ?? 'as_of',
     });
 
     // Model-aware version of the two builders above, so callers that don't
@@ -587,6 +650,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       ltvInputs: state.ltvInputs,
       ueModelInputs: state.ueModelInputs,
       selectedCohorts: state.selectedCohorts,
+      segmentFilter: state.segmentFilter,
       customCharts: state.customCharts,
       dedupeActive: state.dedupeActive,
     });
@@ -608,7 +672,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
     // reason dedupeById is a parameter, not read from state.dedupeActive)
     // sidesteps that entirely. undefined (the default) falls back to
     // state.selectedCohorts, for callers that aren't racing a fresh dispatch.
-    const analyse = async (dedupeById = false, selectedCohortsOverride?: string[] | null) => {
+    const analyse = async (
+      dedupeById = false,
+      selectedCohortsOverride?: string[] | null,
+      segmentFilterOverride?: Record<string, string[]>,
+    ) => {
       const ingest = buildIngest();
       if (!ingest) {
         dispatch({ type: 'analysisFail', error: 'No file loaded — go back and upload one.' });
@@ -639,6 +707,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
             generalInputs: buildLendingGeneralInputs(),
             dedupeById,
             selectedCohorts: selectedCohorts ?? undefined,
+            segmentFilter: segmentFilterOverride ?? state.segmentFilter,
           });
           dispatch({ type: 'analysisDone', payload });
         }
@@ -700,6 +769,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
             exportCharts,
             dedupeById,
             selectedCohorts: state.selectedCohorts ?? undefined,
+            segmentFilter: state.segmentFilter,
           });
           downloadBlob(blob, 'SC_Analysis_Lending.xlsx');
         }
@@ -736,6 +806,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           dedupeById: state.dedupeActive,
           selectedCohorts:
             state.modelKey === 'lending' ? (state.selectedCohorts ?? undefined) : undefined,
+          segmentFilter: state.modelKey === 'lending' ? state.segmentFilter : undefined,
           question,
           history,
           userContext: state.analysisContext,
@@ -827,6 +898,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         generalInputs: buildLendingGeneralInputs(),
         dedupeById: state.dedupeActive,
         selectedCohorts: state.selectedCohorts ?? undefined,
+        segmentFilter: state.segmentFilter,
       });
     };
 
@@ -885,6 +957,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
                 generalInputs: buildLendingGeneralInputs(),
                 dedupeById: state.dedupeActive,
                 selectedCohorts: state.selectedCohorts ?? undefined,
+                segmentFilter: state.segmentFilter,
               };
       dispatch({ type: 'shareStart' });
       try {

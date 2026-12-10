@@ -11,7 +11,13 @@ class ChurnAnalysis:
         self.cohorts = cohorts
         self.gi = gi
         self.stress_multiplier = gi.get("churn_stress_multiplier", 1.7)
-        self._eligible = cohorts[cohorts["active_leases_in_month"] > gi["min_loans_per_cohort"]]
+        eligible = cohorts[cohorts["active_leases_in_month"] > gi["min_loans_per_cohort"]]
+        # Last 12 months only (slides: churn over at least 12 months of cohorts),
+        # so thin start-up months don't set the 95th %ile; all months when none
+        # of the last 12 qualify.
+        cutoff = gi["extraction_date"] - pd.DateOffset(months=12)
+        recent = eligible[eligible["cohort"] > cutoff] if "cohort" in eligible else eligible
+        self._eligible = recent if len(recent) else eligible
 
     def pctile_95(self):
         return self._eligible["churn_rate"].quantile(0.95) if len(self._eligible) else 0.0
@@ -52,8 +58,12 @@ class ChurnAnalysis:
             residual.append(residual[-1] * (1 - c))
         return pd.DataFrame({"month": range(horizon), "residual_value": residual})
 
+    def n_months_used(self):
+        return len(self._eligible)
+
     def as_dict(self):
         return {
+            "n_months_used": self.n_months_used(),
             "pctile_95": self.pctile_95(),
             "avg_churn": self.avg_churn(),
             "stress_churn": self.stress_churn(),

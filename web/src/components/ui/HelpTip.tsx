@@ -4,7 +4,8 @@ import { createPortal } from 'react-dom';
 
 /** A "?" icon that shows `text` in a tooltip on hover or keyboard focus -
  * the same look as Metric's hint icon. */
-export function HelpTip({ text }: { text: string }) {
+/** A "?" icon with a hover tooltip; pass children to make them the trigger instead. */
+export function HelpTip({ text, children }: { text: string; children?: React.ReactNode }) {
   const [tip, setTip] = useState<{ top: number; left: number } | null>(null);
   const timer = useRef<number>();
   const place = (el: HTMLElement) => {
@@ -30,13 +31,17 @@ export function HelpTip({ text }: { text: string }) {
         onMouseLeave={hide}
         onFocus={focusShow}
         onBlur={hide}
-        style={{
-          display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flex: 'none',
-          width: 14, height: 14, marginLeft: 6, borderRadius: '50%', background: '#D8DEE5',
-          color: '#16312E', fontSize: '.7rem', fontWeight: 700, cursor: 'help', verticalAlign: 'middle',
-        }}
+        style={
+          children
+            ? { display: 'inline-flex', cursor: 'help' }
+            : {
+                display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flex: 'none',
+                width: 14, height: 14, marginLeft: 6, borderRadius: '50%', background: '#D8DEE5',
+                color: '#16312E', fontSize: '.7rem', fontWeight: 700, cursor: 'help', verticalAlign: 'middle',
+              }
+        }
       >
-        ?
+        {children ?? '?'}
       </span>
       {createPortal(
         <AnimatePresence>

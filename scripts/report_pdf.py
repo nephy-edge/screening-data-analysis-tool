@@ -113,8 +113,23 @@ SNAPSHOT_DEFINITIONS = {
             "From the earliest contract start date to the latest one (the date the data runs up to).",
         ),
         ("Contracts", "Number of contract rows in the file."),
-        ("Unique Assets", "Number of different assets."),
+        (
+            "Total Assets (unique)",
+            "Asset records in the file, with the number of distinct assets in brackets.",
+        ),
         ("Total Collected", "Total paid across every contract."),
+        (
+            "Average Cost per Asset",
+            "Average acquisition cost of a unique asset, with each asset counted once.",
+        ),
+        (
+            "Average Monthly Collected",
+            "Total collected divided by the months from the earliest contract start to the date the data runs up to.",
+        ),
+        (
+            "MRR",
+            "Monthly recurring revenue: the monthly expected payment on every open contract.",
+        ),
         (
             "Avg MRR per Active Contract",
             "Monthly recurring revenue divided by the number of open contracts.",
@@ -130,9 +145,14 @@ SNAPSHOT_DEFINITIONS = {
         ("Utilisation Rate", "Assets with an open contract as a share of all assets."),
         ("Contracts Churned", "Closed contracts as a share of all contracts."),
         (
-            "Asset LTV (max 95%)",
-            "Resale value after allowing for losses and currency moves, as a share of asset "
-            "cost, capped at 95%. Detail is on the LTV tab.",
+            "95th %ile Churn",
+            "The 95th percentile of monthly cohort churn (contracts that stopped that month "
+            "over contracts active that month).",
+        ),
+        (
+            "Asset LTV",
+            "Resale value after allowing for losses and currency moves, plus credit for future "
+            "rental income, as a share of asset cost. No cap. Detail is on the LTV tab.",
         ),
         (
             "Net UE (Cash Flow)",

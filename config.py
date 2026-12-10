@@ -356,6 +356,9 @@ _DEFAULTS = {
         "fx_stress_factor": 1.2,
         "credit_stress_factor": 1.7,
     },
+    "rental_cohort_defaults": {
+        "projection_window_months": 3,
+    },
     "revolving_defaults": {
         "lgd": 1.0,
         "roll_rate_window": "T12",
@@ -521,7 +524,9 @@ GENERAL_INPUTS_DEFAULTS = CONFIG["general_inputs_defaults"]
 UE_MODEL_COST_DEFAULTS = CONFIG["ue_model_cost_defaults"]
 CREDIT_STRESS = CONFIG["credit_stress"]
 REVOLVING_DEFAULTS = CONFIG["revolving_defaults"]
+RENTAL_COHORT_DEFAULTS = CONFIG["rental_cohort_defaults"]
 FIELD_ALIASES = CONFIG["field_aliases"]
+LTV_COUNTRY_CODES = CONFIG["ltv_country_codes"]
 USAGE_LOG = CONFIG["usage_log"]
 
 

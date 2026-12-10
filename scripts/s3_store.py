@@ -195,7 +195,7 @@ def _load_snapshot(meta_key: str, data_key: str, lazy_data: bool = False) -> dic
     return state
 
 
-def list_profiles(user_id: str) -> list[dict]:
+def list_profiles(user_id: str, strict: bool = False) -> list[dict]:
     """Return this user's saved deals as [{"session_id", "label", "saved_at"}],
     newest first, for the "Resume my saved session" picker.
 
@@ -210,6 +210,8 @@ def list_profiles(user_id: str) -> list[dict]:
     try:
         resp = _client().list_objects_v2(Bucket=_bucket(), Prefix=prefix)
     except Exception:
+        if strict:  # the web API reports this instead of showing "no saved runs"
+            raise
         return []
     session_ids = [
         key[len(prefix) : -len(".json")]
