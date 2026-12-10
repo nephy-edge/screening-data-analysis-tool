@@ -31,6 +31,8 @@ from typing import Any
 import requests
 from ca_bundle import _ca_bundle_path
 
+import config as app_config
+
 
 class WarehouseError(RuntimeError):
     """Any failure talking to (or validating a query against) the warehouse.
@@ -102,6 +104,14 @@ def is_configured() -> bool:
     return bool(_env("SNOWFLAKE_ACCOUNT") and _env("SNOWFLAKE_PAT"))
 
 
+# Single tables allowed outside ALLOWED_SCHEMAS (config.toml [warehouse]),
+# matched on the full DATABASE.SCHEMA.TABLE name - e.g. the FX history table,
+# without opening the rest of MAESTRO_PRD_INT.
+ALLOWED_TABLES: frozenset[str] = frozenset(
+    t.strip().lower() for t in app_config.WAREHOUSE["allowed_tables"] if t.strip()
+)
+
+
 def is_start_of_allowed_schema(schema: str) -> bool:
     # Snowflake identifiers are case-insensitive and canonicalised to upper
     # case, so compare lowercased on both sides.
@@ -128,12 +138,19 @@ def validate_query(sql: str, limit: int | None = None) -> tuple[str, int]:
     if _FORBIDDEN_KEYWORDS.search(sql):
         raise WarehouseError("Only read-only SELECT queries are allowed")
 
-    refs = re.findall(r"(?:from|join|into|update|table)\s+([a-z0-9_]+)\.", sql, re.IGNORECASE)
-    for schema in refs:
+    refs = re.findall(
+        r"(?:from|join|into|update|table)\s+([a-z0-9_]+)((?:\.[a-z0-9_]+){0,2})", sql, re.IGNORECASE
+    )
+    for schema, rest in refs:
+        if not rest:
+            continue  # a bare name (CTE alias or the like), not a schema-qualified table
+        if (schema + rest).lower() in ALLOWED_TABLES:
+            continue
         if not is_start_of_allowed_schema(schema):
             raise WarehouseError(
                 f"Schema '{schema}' is not in the approved allowlist "
-                "(MAESTRO_SRC*, MAESTRO_*_ANA, MAESTRO_*_MRT)"
+                f"({', '.join(ALLOWED_SCHEMAS)}; single tables: "
+                f"{', '.join(sorted(ALLOWED_TABLES)) or 'none'})"
             )
 
     try:

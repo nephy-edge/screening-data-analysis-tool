@@ -70,6 +70,43 @@ def test_allows_the_approved_layers(database):
     assert database in wrapped
 
 
+_DEPLOYED_DEFAULT_SCHEMAS = (
+    "MAESTRO_SRC",
+    "MAESTRO_DEV_ANA",
+    "MAESTRO_UAT_ANA",
+    "MAESTRO_PRD_ANA",
+    "MAESTRO_DEV_MRT",
+    "MAESTRO_UAT_MRT",
+    "MAESTRO_PRD_MRT",
+)
+
+
+def test_the_fx_table_is_allowed_without_opening_its_schema(monkeypatch):
+    """The deployed app has no MAESTRO_PRD_INT in ALLOWED_SCHEMAS; the FX
+    history table is let through on its own via [warehouse] allowed_tables."""
+    monkeypatch.setattr(warehouse, "ALLOWED_SCHEMAS", _DEPLOYED_DEFAULT_SCHEMAS)
+    wrapped, _ = warehouse.validate_query(
+        "select currency_type, date, usd from MAESTRO_PRD_INT.MISC.CURRENCY "
+        "where currency_type in ('KES')",
+        100,
+    )
+    assert "MAESTRO_PRD_INT.MISC.CURRENCY" in wrapped
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT * FROM MAESTRO_PRD_INT.MISC.OTHER_TABLE",
+        "SELECT * FROM MAESTRO_PRD_INT.MISC.CURRENCY_BACKUP",
+        "SELECT * FROM MAESTRO_PRD_INT.MISC.CURRENCY JOIN MAESTRO_PRD_INT.MISC.SECRET ON 1=1",
+    ],
+)
+def test_the_rest_of_the_fx_schema_stays_blocked(monkeypatch, sql):
+    monkeypatch.setattr(warehouse, "ALLOWED_SCHEMAS", _DEPLOYED_DEFAULT_SCHEMAS)
+    with pytest.raises(warehouse.WarehouseError, match="MAESTRO_SRC, MAESTRO_DEV_ANA"):
+        warehouse.validate_query(sql, 10)
+
+
 def test_rejects_a_statement_that_is_not_a_query():
     with pytest.raises(warehouse.WarehouseError):
         warehouse.validate_query("SHOW TABLES IN MAESTRO_SRC.SALMON", 10)

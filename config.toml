@@ -121,8 +121,13 @@ api_url = "https://open.er-api.com/v6/latest/USD"
 cache_ttl_seconds = 3600
 request_timeout_seconds = 15
 # Daily FX history for Lending (CURRENCY_TYPE, DATE, USD = local units per 1 USD).
-# Its database must be in ALLOWED_SCHEMAS (scripts/warehouse.py).
+# Allowed through [warehouse] allowed_tables below, without opening its schema.
 history_table = "MAESTRO_PRD_INT.MISC.CURRENCY"
+
+[warehouse]
+# Single tables the app may read outside ALLOWED_SCHEMAS (shared/warehouse.py),
+# fully named DATABASE.SCHEMA.TABLE. The rest of their schema stays blocked.
+allowed_tables = ["MAESTRO_PRD_INT.MISC.CURRENCY"]
 
 [general_inputs_defaults]
 days_after_term = 90

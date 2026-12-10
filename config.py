@@ -341,6 +341,9 @@ _DEFAULTS = {
         "cache_ttl_seconds": 3600,
         "request_timeout_seconds": 15,
     },
+    "warehouse": {
+        "allowed_tables": [],
+    },
     "general_inputs_defaults": {
         "days_after_term": 90,
         "min_loans_per_cohort": 10,
@@ -520,6 +523,7 @@ CONFIG = _load()
 AI = CONFIG["ai"]
 AI_PROMPTS = AI["prompts"]
 FX = CONFIG["fx"]
+WAREHOUSE = CONFIG["warehouse"]
 GENERAL_INPUTS_DEFAULTS = CONFIG["general_inputs_defaults"]
 UE_MODEL_COST_DEFAULTS = CONFIG["ue_model_cost_defaults"]
 CREDIT_STRESS = CONFIG["credit_stress"]
