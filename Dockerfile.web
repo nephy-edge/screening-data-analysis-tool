@@ -51,8 +51,10 @@ RUN python -m playwright install --with-deps --only-shell chromium \
 # Same Python "core" the Streamlit image ships (web_api imports these too):
 # app-level modules + scripts + rental_and_subscription (load-bearing layout).
 COPY app.py theme.py config.py config.toml ./
-COPY scripts/ ./scripts/
-COPY rental_and_subscription/ ./rental_and_subscription/
+COPY shared/ ./shared/
+COPY lending/ ./lending/
+COPY revolving/ ./revolving/
+COPY rental/ ./rental/
 COPY web_api/ ./web_api/
 
 # Built SPA, served same-origin by FastAPI (web_api/main.py mounts it when

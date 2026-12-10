@@ -27,11 +27,10 @@ README.md
 AGENTS.md
 streamlit_err.log
 streamlit_out.log
-scripts/prompt_evals/
 # Tests and test-data generators run in CI from the repo, never in the image.
-scripts/tests/
-scripts/template_analysis/tests/
-scripts/make_rental_test_data.py
+tests/
+lending/template_analysis/tests/
+rental/make_rental_test_data.py
 # Frontend build outputs / node_modules - kept out of the build context so a
 # Dockerfile.web build starts from a clean `npm ci` (+ fresh vite build) instead
 # of shipping huge/stale local artifacts.

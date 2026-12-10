@@ -35,8 +35,8 @@ from typing import Any, Literal
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 
 # Make both engines importable.
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "rental_and_subscription"))
+for _d in ("shared", "lending", "revolving", "rental"):
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", _d))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 # ...and this package's own directory, so modules here are importable by the
 # bare name the engine code uses. scripts/ai_client.py's
@@ -4356,7 +4356,7 @@ def ai_chat_rental(body: RentalChatBody) -> dict[str, Any]:
 # The Revolving calculation write-up, given to Ask AI so it can explain how
 # each figure is built.
 _REVOLVING_CALCULATIONS = (
-    Path(__file__).resolve().parent.parent / "scripts" / "revolving_analysis" / "CALCULATIONS.md"
+    Path(__file__).resolve().parent.parent / "revolving" / "revolving_analysis" / "CALCULATIONS.md"
 ).read_text(encoding="utf-8")
 
 

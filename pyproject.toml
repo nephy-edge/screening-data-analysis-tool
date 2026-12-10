@@ -8,8 +8,11 @@ include = [
     "app.py",
     "theme.py",
     "config.py",
-    "scripts/**/*.py",
-    "rental_and_subscription/**/*.py",
+    "shared/**/*.py",
+    "lending/**/*.py",
+    "revolving/**/*.py",
+    "rental/**/*.py",
+    "tests/**/*.py",
     "web_api/**/*.py",
 ]
 extend-exclude = ["scripts/archive"]
@@ -29,11 +32,11 @@ select = ["E", "F", "W", "I", "UP"]
 # then import the sibling packages, so the imports genuinely cannot sit at the
 # top (E402) and isort must not reorder them above the path setup (I001).
 "web_api/main.py" = ["E402", "I001"]
-"scripts/s3_store.py" = ["E402"]
-"scripts/profile_store.py" = ["E402"]
-"scripts/tests/test_web_api_auth.py" = ["E402"]
-"scripts/prompt_evals/test_mapping_llm_eval.py" = ["E402"]
-"scripts/prompt_evals/test_mapping_field_coverage.py" = ["E402"]
-"rental_and_subscription/rental_analysis/__init__.py" = ["E402", "F401"]
-"rental_and_subscription/rental_analysis/__main__.py" = ["E402"]
-"rental_and_subscription/rental_analysis/run_all.py" = ["E402"]
+"shared/s3_store.py" = ["E402"]
+"shared/profile_store.py" = ["E402"]
+"tests/test_web_api_auth.py" = ["E402"]
+"tests/prompt_evals/test_mapping_llm_eval.py" = ["E402"]
+"tests/prompt_evals/test_mapping_field_coverage.py" = ["E402"]
+"rental/rental_analysis/__init__.py" = ["E402", "F401"]
+"rental/rental_analysis/__main__.py" = ["E402"]
+"rental/rental_analysis/run_all.py" = ["E402"]
