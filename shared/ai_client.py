@@ -7,7 +7,6 @@ import os
 import re
 
 import requests
-import streamlit as st
 from ca_bundle import _ca_bundle_path
 
 import config as app_config
@@ -17,23 +16,11 @@ DEEPINFRA_CHAT_URL = app_config.AI["chat_url"]
 
 
 def _get_deepinfra_api_key():
-    try:
-        return st.secrets["DEEPINFRA_API_KEY"]
-    except Exception:
-        return os.environ.get("DEEPINFRA_API_KEY")
+    return os.environ.get("DEEPINFRA_API_KEY")
 
 
 def _cache_key(values) -> str:
     return "|".join(sorted(str(v) for v in values))
-
-
-def _invalidate_ai_mapping_guesses() -> None:
-    """Drop cached AI mapping auto-fill results so they are recomputed with the
-    current user-provided context on the next rerun (called when the context
-    text area changes)."""
-    for k in list(st.session_state):
-        if k.startswith("ai_mapping_guess_"):
-            st.session_state.pop(k, None)
 
 
 def _load_cache(path, key) -> dict | None:

@@ -1,14 +1,11 @@
 """Raw-upload column/value normalization shared by both models: coercing
 date columns, cleaning currency/percent-formatted numeric strings, and
 matching a file's raw headers onto canonical template field names via the
-alias tables in config.toml. Pure pandas transforms - no Streamlit widget or
-session-state dependency (the @st.cache_data on _format_normalize is keyed
-on its arguments, not on any UI state)."""
+alias tables in config.toml. Pure pandas transforms."""
 
 import re
 
 import pandas as pd
-import streamlit as st
 from template_analysis.date_detection import detect_date as _detect_date
 
 
@@ -62,10 +59,6 @@ def _normalize_columns(raw: pd.DataFrame, fields, aliases=()) -> pd.DataFrame:
     return raw.rename(columns=rename)
 
 
-@st.cache_data(
-    show_spinner=False,
-    max_entries=8,
-)
 def _format_normalize(
     raw: pd.DataFrame, date_fields, numeric_fields, model_fields=(), aliases=()
 ) -> pd.DataFrame:
