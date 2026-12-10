@@ -31,7 +31,12 @@ export function friendlyError(raw: string | null | undefined): string {
     return 'That upload is no longer available. Please upload the file again.';
   }
   if (/Engine request failed/i.test(m)) {
-    return 'Something went wrong running the analysis. Please try again — if it keeps failing, your file may use a format we don’t fully support yet.';
+    // A server error with an explanation ("Engine request failed: <detail>")
+    // keeps the explanation - it is what says which step failed and why.
+    const detail = m.replace(/^.*?Engine request failed:?\s*/i, '').trim();
+    return detail && !/^\(\d+\)$/.test(detail)
+      ? `Something went wrong running the analysis: ${detail}`
+      : 'Something went wrong running the analysis. Please try again — if it keeps failing, your file may use a format we don’t fully support yet.';
   }
   return `Something went wrong${m ? ` (${m})` : ''}. Please try again.`;
 }
