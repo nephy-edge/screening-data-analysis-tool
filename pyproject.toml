@@ -5,8 +5,6 @@ target-version = "py311"
 # leaving scripts/, rental_and_subscription/ and web_api/ - including every
 # route that handles client data - unlinted by CI.
 include = [
-    "app.py",
-    "theme.py",
     "config.py",
     "shared/**/*.py",
     "lending/**/*.py",
@@ -21,14 +19,7 @@ extend-exclude = ["scripts/archive"]
 select = ["E", "F", "W", "I", "UP"]
 
 [tool.ruff.lint.per-file-ignores]
-# app.py deliberately imports template_analysis after inserting scripts/ onto
-# sys.path, so E402 is skipped per-line with # noqa: E402. That deferred block
-# is incompatible with isort (I001), whose auto-sort would impose an
-# unmaintainable one-symbol-per-import layout, so isort is disabled for this
-# file and the import order is maintained by hand instead.
-"app.py" = ["I001"]
-
-# Same deferred-import pattern as app.py: these insert onto sys.path and only
+# These insert onto sys.path and only
 # then import the sibling packages, so the imports genuinely cannot sit at the
 # top (E402) and isort must not reorder them above the path setup (I001).
 "web_api/main.py" = ["E402", "I001"]

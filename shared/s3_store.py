@@ -18,7 +18,7 @@ are shared across every user, so a user's data is only private because
 nothing lists or reads outside their own users/<safe_id>/ prefix.
 
 Credentials: explicit AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY/AWS_REGION in
-st.secrets or the environment for local dev; when absent (the ECS Express
+the environment (.env) for local dev; when absent (the ECS Express
 deployment), boto3 falls back to its default credential chain, which picks
 up the task role automatically - no static keys in production.
 """
@@ -32,7 +32,6 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 
 import boto3
-import streamlit as st
 from snapshot_common import safe_id as _safe_id
 from snapshot_common import safe_session_id as _safe_session_id
 from snapshot_common import snapshot_fields
@@ -42,10 +41,7 @@ DEFAULT_PREFIX = "ai-tools/"
 
 
 def _secret(name: str) -> str | None:
-    try:
-        return st.secrets[name]
-    except Exception:
-        return os.environ.get(name)
+    return os.environ.get(name)
 
 
 def _bucket() -> str:

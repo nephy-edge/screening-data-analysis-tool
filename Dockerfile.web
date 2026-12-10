@@ -1,8 +1,5 @@
 # Container image for the ECS Express deployment of the React + FastAPI app
-# (web/ + web_api/main.py). This is a sibling of the Streamlit-image Dockerfile:
-# same base image, same "no apt / python-stdlib healthcheck / run as app user"
-# conventions, but it builds the Vite frontend and runs uvicorn instead of
-# streamlit.
+# (web/ + web_api/). It builds the Vite frontend and runs uvicorn.
 #
 # The React SPA and every /api route are served by ONE uvicorn process on the
 # same origin (web_api/main.py mounts web/dist when present and falls back to
@@ -50,7 +47,7 @@ RUN python -m playwright install --with-deps --only-shell chromium \
 
 # Same Python "core" the Streamlit image ships (web_api imports these too):
 # app-level modules + scripts + rental_and_subscription (load-bearing layout).
-COPY app.py theme.py config.py config.toml ./
+COPY config.py config.toml ./
 COPY shared/ ./shared/
 COPY lending/ ./lending/
 COPY revolving/ ./revolving/

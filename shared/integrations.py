@@ -1,46 +1,46 @@
-"""Thin clients for the external services app.py talks to that aren't the
-AI model itself: live FX rates, Slack feedback, and the Snowflake warehouse
-data source (see scripts/warehouse.py - still named "redshift" throughout for
-backward compatibility with the React client's route names). Each secret
-lookup falls back from Streamlit secrets to an environment variable so the
-same code works locally (.env) and on Streamlit Cloud (secrets.toml)."""
+"""Thin clients for the external services the web app talks to that aren't the
+AI model itself: Slack feedback and the Snowflake warehouse data source (see
+shared/warehouse.py - still named "redshift" throughout for backward
+compatibility with the React client's route names). Secrets come from the
+environment (.env locally)."""
 
+import copy
+import functools
 import os
-import re
+import time
 from datetime import datetime as _dt
 
-import pandas as pd
 import requests
-import streamlit as st
 import warehouse
 import warehouse_jobs
 from ca_bundle import _ca_bundle_path
 
-import config as app_config
 
-_FX_API_URL = app_config.FX["api_url"]
+def _ttl_cache(seconds: float):
+    """Memoise a function on its (hashable) arguments for `seconds`, returning
+    a copy so callers can't mutate the cached value."""
 
+    def wrap(fn):
+        store: dict = {}
 
-@st.cache_data(ttl=app_config.FX["cache_ttl_seconds"])
-def _fetch_usd_fx_rates() -> dict:
-    """Live USD exchange rates from a free, keyless, open API (open.er-api.com).
-    Returns {currency_code: units of that currency per 1 USD}; cached for an
-    hour so repeated reruns/uploads don't hammer the endpoint."""
-    resp = requests.get(
-        _FX_API_URL, timeout=app_config.FX["request_timeout_seconds"], verify=_ca_bundle_path()
-    )
-    resp.raise_for_status()
-    data = resp.json()
-    if data.get("result") != "success":
-        raise ValueError(f"FX API returned {data.get('result', 'an error')}")
-    return data["rates"]
+        @functools.wraps(fn)
+        def cached(*args, **kwargs):
+            key = (args, tuple(sorted(kwargs.items())))
+            hit = store.get(key)
+            if hit and time.monotonic() - hit[0] < seconds:
+                return copy.deepcopy(hit[1])
+            value = fn(*args, **kwargs)
+            store[key] = (time.monotonic(), value)
+            return copy.deepcopy(value)
+
+        cached.clear = store.clear
+        return cached
+
+    return wrap
 
 
 def _get_slack_webhook_url():
-    try:
-        return st.secrets["SLACK_WEBHOOK_URL"]
-    except Exception:
-        return os.environ.get("SLACK_WEBHOOK_URL")
+    return os.environ.get("SLACK_WEBHOOK_URL")
 
 
 def _send_slack_feedback(message: str, model: str, user: str = "") -> tuple[bool, str]:
@@ -66,62 +66,6 @@ def _send_slack_feedback(message: str, model: str, user: str = "") -> tuple[bool
         return True, ""
     except Exception as e:
         return False, str(e)
-
-
-def _redshift_available() -> bool:
-    """Whether the warehouse data source can be offered at all. Previously a
-    check for a configured proxy URL + API key; now a check that Snowflake
-    credentials are present, since this app talks to Snowflake directly."""
-    return warehouse.is_configured()
-
-
-@st.cache_data(ttl=300, show_spinner=False)
-def _redshift_list_borrowers() -> list:
-    """List available borrower slugs. Each borrower is its own schema in
-    LOAN_TAPE_DATABASE holding a LOANS table (e.g. MAESTRO_SRC.LEASY.LOANS),
-    so the list is derived from INFORMATION_SCHEMA rather than stored
-    anywhere - it reflects current warehouse metadata and changes only when
-    a new deal onboards.
-
-    Cached for 5min because this data-source branch re-runs on every
-    Streamlit rerun while selected, so without it every keystroke or click
-    would re-query the warehouse for a list that is effectively static. The
-    old proxy held a second, server-side cache for the same reason; going
-    direct means this one is the only one left."""
-    payload = _redshift_query(
-        "SELECT schema_name "
-        f"FROM {warehouse.LOAN_TAPE_DATABASE}.INFORMATION_SCHEMA.SCHEMATA s "
-        "WHERE EXISTS (SELECT 1 FROM "
-        f"{warehouse.LOAN_TAPE_DATABASE}.INFORMATION_SCHEMA.TABLES t "
-        "WHERE t.table_schema = s.schema_name "
-        f"AND t.table_name = '{warehouse.LOAN_TAPE_TABLE}') "
-        "ORDER BY schema_name",
-        500,
-    )
-    return sorted({row[0].lower() for row in payload["rows"]})
-
-
-@st.cache_data(ttl=300, show_spinner=False)
-def _redshift_fetch_loan_tape(borrower: str, limit: int) -> pd.DataFrame:
-    """Fetch one borrower's loan tape. Cached client-side so re-running the
-    script for an unrelated widget change elsewhere doesn't re-run a
-    potentially slow warehouse query for the same borrower/limit.
-
-    `borrower` is checked against the real borrower list rather than only
-    pattern-matched, so a typo fails with a useful message instead of a bare
-    SQL error - and so this can never be pointed at an arbitrary schema.
-    Snowflake identifiers are case-insensitive unquoted, so a lowercase slug
-    like `leasy` resolves to MAESTRO_SRC.LEASY.LOANS."""
-    if not re.fullmatch(r"[a-z0-9_]+", borrower):
-        raise ValueError("Invalid borrower slug")
-    known = set(_redshift_list_borrowers())
-    if borrower not in known:
-        raise ValueError(f"Unknown borrower '{borrower}'. Available: {', '.join(sorted(known))}")
-    payload = _redshift_query(
-        f"SELECT * FROM {warehouse.LOAN_TAPE_DATABASE}.{borrower}.{warehouse.LOAN_TAPE_TABLE}",
-        limit,
-    )
-    return pd.DataFrame(payload["rows"], columns=payload["columns"])
 
 
 def _redshift_query(sql: str, limit: int) -> dict:
@@ -200,7 +144,7 @@ def _redshift_job_status(job_id: str) -> dict:
     return warehouse_jobs.status(job_id)
 
 
-@st.cache_data(ttl=300, show_spinner=False)
+@_ttl_cache(300)
 def _redshift_list_schemas(database: str = "MAESTRO_SRC") -> list[str]:
     """List every schema in `database` via INFORMATION_SCHEMA.SCHEMATA - the
     dropdown source for "Other table"'s schema picker (unlike
@@ -214,7 +158,7 @@ def _redshift_list_schemas(database: str = "MAESTRO_SRC") -> list[str]:
     return [row[0] for row in payload["rows"] if row[0] != "INFORMATION_SCHEMA"]
 
 
-@st.cache_data(ttl=300, show_spinner=False)
+@_ttl_cache(300)
 def _redshift_list_tables(schema: str, database: str = "MAESTRO_SRC") -> list[str]:
     """List every table in `database.schema` via INFORMATION_SCHEMA.TABLES -
     the dropdown source for "Other table"'s table picker, once a schema is
@@ -228,7 +172,7 @@ def _redshift_list_tables(schema: str, database: str = "MAESTRO_SRC") -> list[st
     return [row[0] for row in payload["rows"]]
 
 
-@st.cache_data(ttl=300, show_spinner=False)
+@_ttl_cache(300)
 def _redshift_list_all_tables(database: str = "MAESTRO_SRC") -> list[list[str]]:
     """List every [schema, table] in `database` in one INFORMATION_SCHEMA
     query - the source for the web app's single table picker, so the user
@@ -241,7 +185,7 @@ def _redshift_list_all_tables(database: str = "MAESTRO_SRC") -> list[list[str]]:
     return [[row[0], row[1]] for row in payload["rows"]]
 
 
-@st.cache_data(ttl=300, show_spinner=False)
+@_ttl_cache(300)
 def _redshift_list_columns(schema: str, table: str, database: str = "MAESTRO_SRC") -> list[str]:
     """List every column in `database.schema.table` via INFORMATION_SCHEMA.
     COLUMNS - grounds the natural-language filter suggestion (_suggest_

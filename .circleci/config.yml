@@ -83,7 +83,7 @@ jobs:
       - setup_remote_docker
       - run:
           name: Compile-check the Python
-          command: python -m compileall -q app.py theme.py shared/ lending/ revolving/ rental/ web_api/ && echo ok
+          command: python -m compileall -q config.py shared/ lending/ revolving/ rental/ web_api/ && echo ok
       - build_and_healthcheck
 
   ############################################################################

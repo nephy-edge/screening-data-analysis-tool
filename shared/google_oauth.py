@@ -1,8 +1,5 @@
 """Google OAuth mechanics: the client-credentials lookup, the three token
-endpoints (authorize/token/userinfo), and the Drive access-token helpers.
-Shared by the sign-in flow (login_gates.py) and the "My Google Drive" file
-picker in app.py, which is why the Drive-token helpers live here rather than
-with the sign-in-only code in session_cookie.py/login_gates.py."""
+endpoints (authorize/token/userinfo) and the service-account Drive token."""
 
 import json
 import os
@@ -10,7 +7,6 @@ import time
 from urllib.parse import quote
 
 import requests
-import streamlit as st
 from authlib.jose import jwt
 from ca_bundle import _ca_bundle_path
 
@@ -33,35 +29,15 @@ GOOGLE_LOGIN_SCOPE = (
 
 
 def _get_google_client_id():
-    # st.secrets.get(...) returns None (not an exception) when the key is
-    # simply absent from a secrets.toml that does exist - `or` falls
-    # through to the environment in that case too, not just when secrets.toml
-    # itself is missing (a bare `try/return` here would swallow a
-    # GOOGLE_CLIENT_ID that's only set via os.environ/.env, exactly the
-    # config the FastAPI backend uses - see web_api/main.py's load_dotenv()).
-    try:
-        value = st.secrets.get("GOOGLE_CLIENT_ID")
-    except Exception:
-        value = None
-    return value or os.environ.get("GOOGLE_CLIENT_ID")
+    return os.environ.get("GOOGLE_CLIENT_ID")
 
 
 def _get_google_client_secret():
-    try:
-        value = st.secrets.get("GOOGLE_CLIENT_SECRET")
-    except Exception:
-        value = None
-    return value or os.environ.get("GOOGLE_CLIENT_SECRET")
+    return os.environ.get("GOOGLE_CLIENT_SECRET")
 
 
 def _google_redirect_uri() -> str:
-    uri = None
-    try:
-        uri = st.secrets.get("GOOGLE_REDIRECT_URI")
-    except Exception:
-        pass
-    uri = uri or os.environ.get("GOOGLE_REDIRECT_URI")
-    return uri or "http://localhost:8501"
+    return os.environ.get("GOOGLE_REDIRECT_URI") or "http://localhost:8501"
 
 
 def _google_auth_url(
@@ -172,30 +148,3 @@ def _delegated_drive_token(subject: str | None, scope: str = GOOGLE_DRIVE_SCOPE)
     token["expires_at"] = time.time() + int(token.get("expires_in", 3600))
     token["sa_subject"] = subject
     return token
-
-
-def _gdrive_token() -> dict | None:
-    # Deliberately session-only, not cached to a local file: this app can now
-    # be signed into by multiple different real people (see
-    # _render_google_login_gate), and a shared on-disk token cache would leak
-    # whoever signed in most recently to the next visitor's fresh session.
-    token = st.session_state.get("gdrive_token")
-    # Cognito sign-in carries no Google token - use the service account's own
-    # (Shared Drives / files shared with it) instead of an OAuth consent.
-    if not token and st.session_state.get("auth_mode") == "cognito" and _service_account_info():
-        token = _delegated_drive_token(None)
-        st.session_state["gdrive_token"] = token
-    return token
-
-
-def _gdrive_access_token(token: dict) -> str:
-    if time.time() >= token.get("expires_at", 0) - 60 and "sa_subject" in token:
-        refreshed = _delegated_drive_token(token["sa_subject"])
-        st.session_state["gdrive_token"] = refreshed
-        return refreshed["access_token"]
-    if time.time() >= token.get("expires_at", 0) - 60 and token.get("refresh_token"):
-        refreshed = _refresh_google_token(token["refresh_token"])
-        refreshed["refresh_token"] = token["refresh_token"]
-        st.session_state["gdrive_token"] = refreshed
-        return refreshed["access_token"]
-    return token["access_token"]

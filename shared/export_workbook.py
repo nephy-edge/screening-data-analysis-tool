@@ -16,7 +16,6 @@ from datetime import datetime
 from typing import Any
 
 import pandas as pd
-import streamlit as st
 from openpyxl import Workbook, load_workbook
 from openpyxl.chart import AreaChart, BarChart, LineChart, Reference, ScatterChart, Series
 from openpyxl.chart.shapes import GraphicalProperties
@@ -671,9 +670,6 @@ def _write_derived_data_input(dws, derived_data, n_rows):
         letters[name] = get_column_letter(targets[0])
 
 
-@st.cache_data(
-    show_spinner="Building the Excel export — this can take a while for large portfolios..."
-)
 def _build_lending_export_workbook(
     df,
     cohorts,
@@ -1375,8 +1371,8 @@ def _build_lending_export_workbook(
 def _add_chat_history_sheet(workbook_bytes: bytes, history: list) -> bytes:
     """Append an 'AskAI Chat History' sheet (Role/Message columns, one row per turn) to an
     already-built workbook's raw bytes. Deliberately NOT part of _build_lending_export_workbook
-    (which is @st.cache_data-cached on its inputs, expensive to rebuild, and would otherwise
-    need to be rebuilt from scratch on every single new chat message) - appending a sheet is a
+    (which is expensive to rebuild, and would otherwise need to be rebuilt from scratch on
+    every single new chat message) - appending a sheet is a
     cheap, purely programmatic post-process with no LLM call, so it stays outside that cache
     and only runs when the user actually opts in via the checkbox at download time."""
     wb = load_workbook(io.BytesIO(workbook_bytes))

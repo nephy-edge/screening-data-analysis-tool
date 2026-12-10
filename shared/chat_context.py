@@ -3,13 +3,16 @@ that the Ask AI chatbot (ai_client._ask_data_chatbot) answers questions
 against - never raw loan-level rows, only aggregates already shown on the
 page."""
 
-# Like app.py, this file is dominated by long human-readable prompt lines
-# that can't be reflowed without changing the delivered text. See app.py's
-# own top-of-file E501 note.
+# This file is dominated by long human-readable prompt lines that can't be
+# reflowed without changing the delivered text.
 # ruff: noqa: E501
 
 import pandas as pd
-from html_tables import fmt
+
+
+def fmt(value, spec="{:.1%}"):
+    return spec.format(value) if pd.notna(value) else "n/a"
+
 
 # Rental & Subscription formulas, as rental_analysis computes them (the same
 # wording as the Summary / UE tooltips), so Ask AI explains the real method.
