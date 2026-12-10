@@ -1913,6 +1913,7 @@ CURRENCY_FIELDS = {
     "Expected Fee",
     "Total Paid",
     "Total Due",
+    "Principal Outstanding",
     "downpayment",
     "total_contract_value",
     "monthly_expected_payment",
@@ -1990,6 +1991,7 @@ LENDING_NUMERIC_FIELDS = {
     "Expected Fee",
     "Total Paid",
     "Total Due",
+    "Principal Outstanding",
     "Days Late",
     "Term (days)",
 }

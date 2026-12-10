@@ -76,6 +76,19 @@ def test_principal_outstanding_counts_a_loan_with_a_blank_fee():
     assert m["principalOutstanding"] == pytest.approx(500.0 - 300.0 * 500.0 / 550.0)
 
 
+def test_principal_outstanding_uses_the_mapped_column_when_present():
+    df = _tape()
+    df["Principal Outstanding"] = [999.0, 999.0, 420.0]  # matured loans a, b ignored
+    m = lending_summary_metrics(df, _Gi(), _UE, _LTV)
+    assert m["principalOutstanding"] == pytest.approx(420.0)
+    assert m["principalOutstandingFromTape"] is True
+    df.loc[2, "Principal Outstanding"] = float("nan")  # blank -> pro-rata estimate
+    m2 = lending_summary_metrics(df, _Gi(), _UE, _LTV)
+    assert m2["principalOutstanding"] == pytest.approx(500.0 - 300.0 * 500.0 / 555.0)
+    m3 = lending_summary_metrics(_tape(), _Gi(), _UE, _LTV)
+    assert m3["principalOutstandingFromTape"] is False
+
+
 def test_pvd_uses_matured_loans_only():
     m = lending_summary_metrics(_tape(), _Gi(), _UE, _LTV)
     # (1000 + 2000) / (1110 + 2220), loan "c" excluded as unmatured.

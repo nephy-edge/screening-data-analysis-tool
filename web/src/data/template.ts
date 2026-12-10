@@ -19,6 +19,7 @@ export const TEMPLATE_FIELDS: MappingField[] = [
   { key: 'Term (days)', label: 'Term (days)', required: false, description: 'Loan term in days (overrides completion-date-derived tenor)' },
   { key: 'Country', label: 'Country', required: false, description: 'Country of the loan' },
   { key: 'Product', label: 'Product', required: false, description: 'Loan product name or type' },
+  { key: 'Principal Outstanding', label: 'Principal Outstanding', required: false, description: "Principal still owed per loan, from the lender's books. If mapped, used instead of the pro-rata estimate." },
 ];
 
 export const RENTAL_TEMPLATE_FIELDS: MappingField[] = [

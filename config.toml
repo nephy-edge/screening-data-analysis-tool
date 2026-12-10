@@ -231,6 +231,7 @@ feedback_tab = "Feedback"
 "Currency" = ["currency", "currency type", "currency_type", "ccy", "currency code", "loan currency"]
 "Country" = ["country", "country code", "country name", "market"]
 "Product" = ["product", "product type", "product name", "loan product"]
+"Principal Outstanding" = ["principal outstanding", "outstanding principal", "principal balance", "outstanding principal balance"]
 
 [field_aliases.revolving]
 # Header aliases for AI-free auto-mapping on the mapping screen.

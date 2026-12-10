@@ -58,7 +58,12 @@ def lending_summary_metrics(
             + gbv_df["Expected Fee"].fillna(0)
         )
         repaid = gbv_df["Total Paid"] * gbv_df["Principal Value"] / owed
-        principal_outstanding = (gbv_df["Principal Value"] - repaid).clip(lower=0).sum()
+        per_loan = (gbv_df["Principal Value"] - repaid).clip(lower=0)
+        # A mapped "Principal Outstanding" column (the lender's own balance)
+        # replaces the estimate loan by loan; blanks fall back to it.
+        if "Principal Outstanding" in gbv_df.columns:
+            per_loan = gbv_df["Principal Outstanding"].clip(lower=0).fillna(per_loan)
+        principal_outstanding = per_loan.sum()
 
     matured = df[df["Reached T+3?"]]
     matured_paid = matured["Total Paid"].sum()
@@ -90,6 +95,7 @@ def lending_summary_metrics(
         "dataUpTo": str(df["Disbursement Date"].max().date()),
         "outstandingGbv": outstanding_gbv,
         "principalOutstanding": principal_outstanding,
+        "principalOutstandingFromTape": "Principal Outstanding" in df.columns,
         "lossRate": ue_data["Average Loss"],
         "pctile95LossRate": ltv_data["95th Percentile Losses"],
         "productInterestRate": ue_data["Average Interest %"],

@@ -801,13 +801,17 @@ def _build_lending_export_workbook(
                     (
                         "Principal Outstanding",
                         sm.get("principalOutstanding"),
-                        "ASSUMPTION: an estimate, not on the loan tape. The principal still owed on loans that have not yet reached the end of their term, assuming each payment is split pro rata between principal and interest/fees (other companies may allocate payments differently).",
+                        "From the tape's mapped Principal Outstanding column, for loans that have not yet reached the end of their term (a blank balance falls back to the pro-rata estimate)."
+                        if sm.get("principalOutstandingFromTape")
+                        else "ASSUMPTION: an estimate, not on the loan tape. The principal still owed on loans that have not yet reached the end of their term, assuming each payment is split pro rata between principal and interest/fees (other companies may allocate payments differently).",
                         None,
                     ),
                     (
                         "Principal Outstanding",
                         sm.get("principalOutstanding"),
-                        "ASSUMPTION: an estimate, not on the loan tape. Per loan where Reached T+3? is FALSE: Principal - Total Paid x Principal / (Principal + Expected Interest + Expected Fee), floored at 0. Assumes each payment is split pro rata between principal and interest/fees; other companies may allocate payments differently.",
+                        "From the tape's mapped Principal Outstanding column, for loans that have not yet reached the end of their term (a blank balance falls back to the pro-rata estimate)."
+                        if sm.get("principalOutstandingFromTape")
+                        else "ASSUMPTION: an estimate, not on the loan tape. Per loan where Reached T+3? is FALSE: Principal - Total Paid x Principal / (Principal + Expected Interest + Expected Fee), floored at 0. Assumes each payment is split pro rata between principal and interest/fees; other companies may allocate payments differently.",
                         None,
                     ),
                     (
