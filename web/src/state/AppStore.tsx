@@ -22,6 +22,7 @@ import {
   type RevolvingResponse,
   type RestorePayload,
   type UeModelAssumptions,
+  type UeSegmentInputs,
   type WhatIf,
   type DataGrid,
   type RevolvingAnalyseInput,
@@ -136,6 +137,9 @@ export interface AppState {
    * as ltvInputs and so Ask AI can quote the figures on screen. null means
    * untouched: the defaults the analysis response carries. */
   ueModelInputs: UeModelAssumptions | null;
+  /** UE > By Country & Product inputs (per-country costs); null = untouched,
+   * every country at the UE Model defaults. Session only, not saved. */
+  ueSegmentInputs: UeSegmentInputs | null;
 }
 
 type Action =
@@ -174,7 +178,8 @@ type Action =
   | { type: 'setSelectedCohorts'; cohorts: string[] | null }
   | { type: 'setSegmentFilter'; filter: Record<string, string[]> }
   | { type: 'setLtvInputs'; inputs: Partial<LtvCalcInputs> }
-  | { type: 'setUeModelInputs'; inputs: UeModelAssumptions | null };
+  | { type: 'setUeModelInputs'; inputs: UeModelAssumptions | null }
+  | { type: 'setUeSegmentInputs'; inputs: UeSegmentInputs | null };
 
 const today = new Date().toISOString().slice(0, 10);
 
@@ -239,6 +244,7 @@ const initialState: AppState = {
     includeUnfinished: false,
   },
   ueModelInputs: null,
+  ueSegmentInputs: null,
 };
 
 function reducer(state: AppState, action: Action): AppState {
@@ -282,6 +288,7 @@ function reducer(state: AppState, action: Action): AppState {
         customCharts: [],
         ltvInputs: initialState.ltvInputs,
         ueModelInputs: null,
+        ueSegmentInputs: null,
       };
     case 'setAnalysisContext':
       return { ...state, analysisContext: action.value };
@@ -381,6 +388,8 @@ function reducer(state: AppState, action: Action): AppState {
       return { ...state, ltvInputs: { ...state.ltvInputs, ...action.inputs } };
     case 'setUeModelInputs':
       return { ...state, ueModelInputs: action.inputs };
+    case 'setUeSegmentInputs':
+      return { ...state, ueSegmentInputs: action.inputs };
     case 'setMapping':
       return {
         ...state,
@@ -770,6 +779,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
             dedupeById,
             selectedCohorts: state.selectedCohorts ?? undefined,
             segmentFilter: state.segmentFilter,
+            ueSegmentInputs: state.ueSegmentInputs ?? undefined,
           });
           downloadBlob(blob, 'SC_Analysis_Lending.xlsx');
         }

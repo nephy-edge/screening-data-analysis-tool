@@ -95,6 +95,28 @@ export interface AnalysisResponse {
    * edits the manual cost / loss-rate assumptions, mirroring app.py's
    * interactive _render_ue_model_ai_tab. */
   ueModel?: UeModelInputs;
+  /** The same aggregates per Country x Product; empty for one country and
+   * one product. */
+  ueBySegment?: UeSegmentRow[];
+}
+
+export type UeSegmentRow = Omit<UeModelInputs, 'costDefaults'> & {
+  country: string;
+  product: string;
+  totalDue: number | null;
+  totalPaid: number;
+  /** Not-yet-matured loans' principal still owed, as the Summary page. */
+  principalOutstanding: number | null;
+};
+
+/** UE > By Country & Product inputs: per-country costs (decimals) plus the
+ * shared loss choice and minimum matured loans. Sent with the export so its
+ * "UE Inputs by Country" tab starts from what's on screen. */
+export interface UeSegmentInputs {
+  countries: Record<string, Pick<UeModelAssumptions, 'upfrontCostPct' | 'ongoingCostPct' | 'financingCostPct' | 'facilityFeePct' | 'hedgeCostPct'>>;
+  lossChoice: UeModelAssumptions['lossChoice'];
+  lossInputPct: number | null;
+  minMatured: number;
 }
 
 /** Raw inputs served for the lending UE Model sub-tab - see
@@ -396,6 +418,8 @@ export interface LendingAnalyseInput {
   selectedCohorts?: string[];
   /** Summary tab filter: {Country|Product: values to keep}; missing = all. */
   segmentFilter?: Record<string, string[]>;
+  /** UE by Country & Product inputs (export only). */
+  ueSegmentInputs?: UeSegmentInputs;
 }
 
 /** Run the lending LTV / Unit Economics analysis for a mapped dataset.

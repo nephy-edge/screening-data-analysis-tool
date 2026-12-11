@@ -235,6 +235,13 @@ def test_ltv_inputs_are_split_by_country_for_a_multi_country_book():
         "/api/export/html/lending", json={"body": {"ingest": ingest, "generalInputs": gi}}
     ).text
     assert "LTV by country" in html and "Blended (all countries)" in html
+    # The LTV tab's "Blended" pick is sent as the UI sentinel '__blended__';
+    # the report must not look it up as a calculator country (KeyError).
+    blended = client.post(
+        "/api/export/html/lending",
+        json={"body": {"ingest": ingest, "generalInputs": gi}, "ltv": {"country": "__blended__"}},
+    )
+    assert blended.status_code == 200 and "Blended (all countries)" in blended.text
     xlsx = client.post("/api/export/lending", json={"ingest": ingest, "generalInputs": gi})
     sheet = pd.read_excel(io.BytesIO(xlsx.content), sheet_name="LTV by Country", index_col=0)
     assert list(sheet.columns) == ["Egypt", "Kenya"]

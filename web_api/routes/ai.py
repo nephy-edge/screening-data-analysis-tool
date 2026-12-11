@@ -51,6 +51,7 @@ from web_api.core import (
     RevolvingGeneralInputsBody,
     UeModelInputsBody,
     _ai_error,
+    _ltv_calc_country,
     _ltv_calculator_payload,
     _rental_pipeline,
     _require_identity,
@@ -481,7 +482,7 @@ def _lending_chat_ltv_lines(
     dropdowns, with the green inputs taken from the analysis the same way
     LtvTabs.tsx does (interest and loss limited to the General Inputs cohort
     range; a range with no data gives n/a, which the calculator handles)."""
-    body = (ltv_calc or LtvCalcBody()).model_copy(
+    body = _ltv_calc_country(ltv_calc or LtvCalcBody(), c.get("ltv_by_country") or []).model_copy(
         update={
             "averageInterest": c["ltv_interest"],
             "termDays": ltv_data.get("Average Term"),

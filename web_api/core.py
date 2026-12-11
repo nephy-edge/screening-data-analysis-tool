@@ -55,7 +55,7 @@ from revolving_analysis.metrics import BY_KEY as REVOLVING_METRICS
 from revolving_analysis.monthly_input import REQUIRED_COLUMNS as REVOLVING_REQUIRED_COLUMNS
 from revolving_analysis.settings import WINDOW_LENGTHS as REVOLVING_WINDOWS
 from share_html import build_share_html
-from summary_metrics import lending_summary_metrics
+from summary_metrics import lending_summary_metrics, principal_outstanding_by_loan
 from template_analysis.cohorts import build_cohorts
 from template_analysis.cohorts_for_x_or_more_loans import filter_cohorts
 from template_analysis.data_input import process_data_input
@@ -249,6 +249,26 @@ class ChartSpecBody(BaseModel):
     )
 
 
+class UeSegmentCostsBody(BaseModel):
+    """One country's UE cost assumptions (decimals, as UeModelInputsBody)."""
+
+    upfrontCostPct: float = Field(0, ge=0)
+    ongoingCostPct: float = Field(0, ge=0)
+    financingCostPct: float = Field(0, ge=0)
+    facilityFeePct: float = Field(0, ge=0)
+    hedgeCostPct: float = Field(0, ge=0)
+
+
+class UeSegmentInputsBody(BaseModel):
+    """UE > By Country & Product's inputs, written to the export's
+    'UE Inputs by Country' tab so its formulas start from what's on screen."""
+
+    countries: dict[str, UeSegmentCostsBody] = Field(default_factory=dict)
+    lossChoice: Literal["Actual", "Proxy", "Input"] = "Actual"
+    lossInputPct: float | None = Field(None, ge=0)
+    minMatured: int = Field(50, ge=0)
+
+
 class LendingAnalyseBody(BaseModel):
     rows: list[dict[str, Any]] = Field(
         default_factory=list, description="Mapped rows keyed by canonical template field names."
@@ -271,6 +291,8 @@ class LendingAnalyseBody(BaseModel):
     # the Ask AI transcript as an extra sheet (mirrors app.py's opt-in
     # "Include the Ask AI chat history" download). Ignored by /api/analyse.
     chatHistory: list[dict[str, Any]] = Field(default_factory=list)
+    # The UE by Country & Product inputs (export only; ignored by /api/analyse).
+    ueSegmentInputs: UeSegmentInputsBody | None = None
 
 
 class RentalGeneralInputsBody(BaseModel):
@@ -1396,6 +1418,37 @@ def _ue_model_payload(processed: pd.DataFrame, ue_data: dict) -> dict[str, Any]:
     }
 
 
+def _ue_by_segment(processed: pd.DataFrame) -> list[dict[str, Any]]:
+    """The UE Model's matured-loan aggregates (_ue_model_payload) per Country x
+    Product (the screen and export add their own overall Total). Empty unless
+    the book has 2+ countries or 2+ products - one group would only repeat the
+    UE Model."""
+    cols = [c for c in ("Country", "Product") if c in processed.columns]
+    if not cols:
+        return []
+    keys = processed[cols].astype("string").apply(lambda s: s.str.strip()).fillna("(blank)")
+    country = keys["Country"] if "Country" in keys else pd.Series("All", index=keys.index)
+    product = keys["Product"] if "Product" in keys else pd.Series("All", index=keys.index)
+    if country.nunique() < 2 and product.nunique() < 2:
+        return []
+    rows = []
+    for c in sorted(country.unique()):
+        in_c = country == c
+        for p in sorted(product[in_c].unique()):
+            sub = processed[in_c & (product == p)]
+            payload = _ue_model_payload(sub, UeAnalysis(sub).as_dict())
+            payload.pop("costDefaults", None)
+            # For the export's values fallback (tape too large for Data Input).
+            payload["totalDue"] = float(sub["Total Due"].sum()) if "Total Due" in sub else None
+            payload["totalPaid"] = float(sub["Total Paid"].sum())
+            # As the Summary page: loans not yet matured.
+            payload["principalOutstanding"] = float(
+                principal_outstanding_by_loan(sub[~sub["Reached T+3?"]]).sum()
+            )
+            rows.append({"country": c, "product": p, **payload})
+    return rows
+
+
 def _irr(cashflows: list[float]) -> float | None:
     """Newton-Raphson IRR, ported 1:1 from the React UE Model tab's `irr()`
     (AnalysisSession.tsx) so a figure the analyst reads off the workbook cell
@@ -1847,6 +1900,18 @@ class LtvCalcBody(BaseModel):
         False,
         description="The LTV tab's checkbox: count every loan in a cohort for the loss, "
         "finished or not. Only read by Ask AI, which recomputes the loss from the analysis.",
+    )
+
+
+def _ltv_calc_country(body: LtvCalcBody, by_country: list[dict]) -> LtvCalcBody:
+    """The LTV tab's "Blended (all countries)" pick arrives as the UI sentinel
+    '__blended__', which is no calculator country. Swap in the biggest country
+    by weight, as LtvTabs.tsx's calcCountry does for its single run."""
+    if body.country != "__blended__":
+        return body
+    rows = sorted((r for r in by_country if r.get("ltvCountry")), key=lambda r: -r["weight"])
+    return body.model_copy(
+        update={"country": rows[0]["ltvCountry"] if rows else LtvCalcBody().country}
     )
 
 

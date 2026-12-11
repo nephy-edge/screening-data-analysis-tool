@@ -39,6 +39,8 @@ import {
   ReferenceLine,
 } from 'recharts';
 import type { DataGrid, EscalateResult, QualityCheck, TamperCheck, RentalViewsMonth, SummaryChartRow, UeModelAssumptions, WhatIf } from '../api/engine';
+import { ueModelMetrics } from '../lib/ueModel';
+import { UeBySegmentTab } from './UeBySegmentTab';
 import { RENTAL_UE_DEFAULTS, type RentalUeInputs } from '../state/types';
 import {
   escalateVariance,
@@ -1080,34 +1082,48 @@ const COHORT_CHART_KINDS = ['Line', 'Bar', 'Area', 'Scatter'] as const;
  * Deliberately not wired into the global customCharts/getChartDataSources
  * machinery: this plots the tab's own locally-filtered cohort_view, not one
  * of the app-wide chart data sources. */
-function CohortsExploreChart({ rows }: { rows: Array<Record<string, unknown>> }) {
-  const numeric = numericColumns(rows).filter((c) => c !== 'Cohort');
-  const categorical = categoricalColumns(rows, numeric).filter((c) => c !== 'Cohort');
+function CohortsExploreChart({
+  rows,
+  xCol = 'Cohort',
+  pctCols = COHORT_PCT_COLS,
+  defaultKind = 'Line',
+}: {
+  rows: Array<Record<string, unknown>>;
+  /** X axis column (UE > By Country & Product plots Product or Country). */
+  xCol?: string;
+  /** Rate columns, shown as percentages. */
+  pctCols?: Set<string>;
+  defaultKind?: (typeof COHORT_CHART_KINDS)[number];
+}) {
+  const numeric = numericColumns(rows).filter((c) => c !== xCol);
+  const categorical = categoricalColumns(rows, numeric).filter((c) => c !== xCol);
   const [yCol, setYCol] = useState(() => pickDefaultY(numeric));
-  const [kind, setKind] = useState<(typeof COHORT_CHART_KINDS)[number]>('Line');
+  const [kind, setKind] = useState<(typeof COHORT_CHART_KINDS)[number]>(defaultKind);
   const [colorCol, setColorCol] = useState<string | null>(null);
 
   if (numeric.length === 0) return null;
   const effectiveY = numeric.includes(yCol) ? yCol : numeric[0];
   const effectiveColor = colorCol && categorical.includes(colorCol) ? colorCol : null;
 
-  const points = aggregateChartData(rows, 'Cohort', effectiveY, effectiveColor);
-  const { data: wideData, seriesNames } = pivotWide(points, 'Cohort', effectiveY, effectiveColor);
-  const card: ChartCardSpec = { id: 0, source: '', kind, xCol: 'Cohort', yCol: effectiveY, colorCol: effectiveColor };
+  const points = aggregateChartData(rows, xCol, effectiveY, effectiveColor);
+  const { data: wideData, seriesNames } = pivotWide(points, xCol, effectiveY, effectiveColor);
+  const card: ChartCardSpec = { id: 0, source: '', kind, xCol, yCol: effectiveY, colorCol: effectiveColor };
 
-  const isPct = COHORT_PCT_COLS.has(effectiveY);
+  const isPct = pctCols.has(effectiveY);
   const chartOpts: ChartRenderOpts = {
-    xLabel: 'Cohort',
+    xLabel: xCol,
     yLabel: effectiveY,
-    xTickFormat: (v) => str(v).slice(0, 7),
+    xTickFormat:
+      xCol === 'Cohort' ? (v) => str(v).slice(0, 7) : (v) => (str(v).length > 18 ? `${str(v).slice(0, 17)}…` : str(v)),
+    hideXTicks: xCol !== 'Cohort',
     yTickFormat: (v) => (isPct ? `${(v * 100).toFixed(0)}%` : v.toLocaleString(undefined, { notation: 'compact' })),
-    tooltipFormat: (v, name) => [cohortCell(effectiveY, v), name],
+    tooltipFormat: (v, name) => [xCol === 'Cohort' ? cohortCell(effectiveY, v) : isPct ? fpct(v, 1) : fnum(num(v)), name],
   };
 
   return (
     <div className="sd-card">
       <h2 className="sd-h2">
-        {effectiveY} by Cohort{kind !== 'Scatter' ? ` (${kind.toLowerCase()})` : ''}
+        {effectiveY} by {xCol}{kind !== 'Scatter' ? ` (${kind.toLowerCase()})` : ''}
       </h2>
       <div
         style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: 10, marginBottom: 12 }}
@@ -1459,25 +1475,6 @@ function RentalCashflowTable({ rows }: { rows: CashflowRow[] }) {
   );
 }
 
-function irr(cashflows: number[]): number | null {
-  if (cashflows.length === 0) return null;
-  let rate = 0.1;
-  for (let iter = 0; iter < 200; iter++) {
-    let f = 0;
-    let fd = 0;
-    for (let i = 0; i < cashflows.length; i++) {
-      const denom = Math.pow(1 + rate, i);
-      f += cashflows[i] / denom;
-      fd -= (i * cashflows[i]) / Math.pow(1 + rate, i + 1);
-    }
-    if (Math.abs(f) < 1e-9) return rate;
-    if (!isFinite(fd) || fd === 0) return null;
-    rate = rate - f / fd;
-    if (!isFinite(rate)) return null;
-  }
-  return null;
-}
-
 /** A single Cohort line chart with an average reference line - the same
  * layered Altair chart app.py's lending UE Overview tab draws for each
  * metric (loss, term, interest %, fee %) per cohort. */
@@ -1796,16 +1793,37 @@ function RentalRepaymentCurve({ rows, observed }: { rows: Array<Record<string, u
 
 /** The lending Unit Economics tab - mirrors app.py's lending tabs[4] ("Unit
  * Economics Analysis") with its Overview / UE Model sub-tabs. */
+const UE_SEG_PCT_COLS = new Set(['Loss %', 'Gross IRR', 'Net IRR']);
+
 function LendingUnitEconomicsTab() {
-  const [subTab, setSubTab] = useState<'overview' | 'model'>('overview');
+  const { state } = useAppStore();
+  type Sub = 'overview' | 'model' | 'segment';
+  const [subTab, setSubTab] = useState<Sub>('overview');
+  // Shown for 2+ countries or products; kept (with a message) if the filter
+  // narrows while it's open, so it doesn't vanish under the user.
+  const hasSegments = (state.analysisResponse?.ueBySegment?.length ?? 0) > 0;
   const subTabs = [
     { id: 'overview', label: 'Overview' },
     { id: 'model', label: 'UE Model' },
+    ...(hasSegments || subTab === 'segment' ? [{ id: 'segment', label: 'By Country & Product' }] : []),
   ];
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-      <Tabs items={subTabs} value={subTab} onChange={(v) => setSubTab(v as 'overview' | 'model')} />
-      {subTab === 'overview' ? <LendingUeOverviewTab /> : <LendingUeModelTab />}
+      <Tabs items={subTabs} value={subTab} onChange={(v) => setSubTab(v as Sub)} />
+      {subTab === 'overview' ? (
+        <LendingUeOverviewTab />
+      ) : subTab === 'model' ? (
+        <LendingUeModelTab />
+      ) : (
+        <UeBySegmentTab
+          onOpenUeModel={() => setSubTab('model')}
+          // The Cohorts tab's chart picker, on this tab's rows (passed in
+          // rather than imported, as UeBySegmentTab is imported from here).
+          renderChart={(rows) => (
+            <CohortsExploreChart rows={rows} xCol="Product" pctCols={UE_SEG_PCT_COLS} defaultKind="Bar" />
+          )}
+        />
+      )}
     </div>
   );
 }
@@ -1896,83 +1914,11 @@ function LendingUeModelTab() {
   if (!response || !m) return <Alert tone="info">Run analysis to see the UE Model.</Alert>;
   const ue = response.ue as Record<string, unknown>;
 
-  // Every value below ports app.py's _render_ue_model_ai_tab arithmetic one
-  // for one (see the comments there for the economic reasoning).
-  const lossRate =
-    lossChoice === 'Actual' ? m.actualLossRate
-    : lossChoice === 'Proxy' ? m.lossRateProxy
-    : lossInput / 100;
-
-  const principal = m.principal;
-  const maturedOwed = m.maturedOwed;
-  const maturedPrincipal = m.maturedPrincipal;
-
-  const lossesDollar =
-    lossRate != null && typeof maturedOwed === 'number' && Number.isFinite(maturedOwed)
-      ? lossRate * maturedOwed
-      : null;
-  const lossesPctOfGbv =
-    lossesDollar != null && principal != null && principal ? lossesDollar / principal : null;
-
-  const termM = num(ue['Average Expected Term']) != null ? (num(ue['Average Expected Term'])! / 30.4375) : null;
-  const impliedInterest =
-    num(ue['Average Interest %']) != null && termM ? (num(ue['Average Interest %'])! / termM) * 12 * 2 : null;
-  const impliedMonthly = impliedInterest != null ? impliedInterest / 12 : null;
-
+  const {
+    lossesPctOfGbv, termM, impliedInterest, impliedMonthly, grossIrr, netIrr, costOfFinancePct,
+    variableCostsPct, costOfFinanceOverTerm, incomeNetLossesMargin, productMargin,
+  } = ueModelMetrics(m, inputs);
   const nMatured = m.nMatured;
-  const maturedTermM = m.maturedTermM;
-  const avgPrincipalMatured = nMatured ? (maturedPrincipal ?? 0) / nMatured : null;
-  const avgFeeMatured = nMatured ? (m.maturedOriginationIncome ?? 0) / nMatured : null;
-  const avgGbvMatured =
-    nMatured && maturedOwed != null ? maturedOwed / nMatured : null;
-  const nPeriods =
-    typeof maturedTermM === 'number' && Number.isFinite(maturedTermM) && maturedTermM > 0
-      ? Math.round(maturedTermM) + 3
-      : null;
-
-  let grossIrr = null;
-  if (
-    nPeriods != null &&
-    avgPrincipalMatured != null &&
-    Number.isFinite(avgPrincipalMatured) &&
-    avgGbvMatured != null &&
-    Number.isFinite(avgGbvMatured) &&
-    lossRate != null &&
-    maturedOwed != null
-  ) {
-    const cf0 = -avgPrincipalMatured + avgFeeMatured! - upfrontCostPct * avgPrincipalMatured;
-    const monthlyCf =
-      (avgGbvMatured / nPeriods) * (1 - lossRate) -
-      (ongoingCostPct * avgPrincipalMatured) / nPeriods;
-    const cashflows = [cf0, ...Array<number>(nPeriods).fill(monthlyCf)];
-    const monthlyIrr = irr(cashflows);
-    if (monthlyIrr != null) grossIrr = Math.pow(1 + monthlyIrr, 12) - 1;
-  }
-
-  const costOfFinancePct = financingCostPct + facilityFeePct + hedgeCostPct;
-  const netIrr = grossIrr != null ? grossIrr - costOfFinancePct : null;
-
-  const variableCostsPct = upfrontCostPct + ongoingCostPct;
-  const costOfFinanceOverTerm =
-    typeof maturedTermM === 'number' && Number.isFinite(maturedTermM)
-      ? costOfFinancePct * (maturedTermM / 12)
-      : null;
-
-  const incomeNetLosses =
-    typeof m.maturedRevenue === 'number' && typeof m.maturedOriginationIncome === 'number' && lossesDollar != null
-      ? m.maturedRevenue + m.maturedOriginationIncome - lossesDollar
-      : null;
-  const incomeNetLossesMargin =
-    incomeNetLosses != null && maturedPrincipal != null && maturedPrincipal
-      ? incomeNetLosses / maturedPrincipal
-      : null;
-  const variableCostsDollar = maturedPrincipal != null ? variableCostsPct * maturedPrincipal : null;
-  const productContribution =
-    incomeNetLosses != null && variableCostsDollar != null ? incomeNetLosses - variableCostsDollar : null;
-  const productMargin =
-    productContribution != null && maturedPrincipal != null && maturedPrincipal
-      ? productContribution / maturedPrincipal
-      : null;
 
   const fmtPct = (v: number | null | undefined) => (v == null || !Number.isFinite(v) ? 'n/a' : `${(v * 100).toFixed(2)}%`);
   const fmtPct1 = (v: number | null | undefined) => (v == null || !Number.isFinite(v) ? 'n/a' : `${(v * 100).toFixed(1)}%`);
@@ -2120,6 +2066,9 @@ interface ChartRenderOpts {
   xLabel?: string;
   yLabel?: string;
   xTickFormat?: (v: unknown) => string;
+  /** Long category labels (product names): hide the X tick labels (the
+   * tooltip names each point) and space the legend off the axis title. */
+  hideXTicks?: boolean;
   yTickFormat?: (v: number) => string;
   tooltipFormat?: (v: unknown, name: string) => [ReactNode, string];
 }
@@ -2145,6 +2094,8 @@ function renderChart(
     ? { value: opts.yLabel, angle: -90, position: 'insideLeft' as const, fontSize: 11 }
     : undefined;
   const margin = { top: 8, right: 16, bottom: opts.xLabel ? 22 : 0, left: opts.yLabel ? 12 : -8 };
+  const xTickProps = opts.hideXTicks ? { tick: false as const } : {};
+  const legendStyle = opts.hideXTicks ? { fontSize: 11, paddingTop: 16 } : undefined;
   if (card.kind === 'Scatter') {
     return (
       <ScatterChart margin={margin}>
@@ -2156,6 +2107,7 @@ function renderChart(
           tick={{ fontSize: 11, fill: '#666' }}
           tickFormatter={xTickFormat}
           label={xAxisLabel}
+          {...xTickProps}
         />
         <YAxis
           dataKey="y"
@@ -2165,7 +2117,7 @@ function renderChart(
           label={yAxisLabel}
         />
         <Tooltip formatter={opts.tooltipFormat} />
-        {showLegend && <Legend />}
+        {showLegend && <Legend wrapperStyle={legendStyle} />}
         {seriesNames.map((s, i) => (
           <Scatter
             key={s}
@@ -2185,10 +2137,11 @@ function renderChart(
         tick={{ fontSize: 11, fill: '#666' }}
         tickFormatter={xTickFormat}
         label={xAxisLabel}
+        {...xTickProps}
       />
       <YAxis tick={{ fontSize: 11, fill: '#666' }} tickFormatter={opts.yTickFormat} label={yAxisLabel} />
       <Tooltip formatter={opts.tooltipFormat} />
-      {showLegend && <Legend />}
+      {showLegend && <Legend wrapperStyle={legendStyle} />}
     </>
   );
   if (card.kind === 'Bar') {

@@ -33,7 +33,9 @@ from web_api.core import (
     _get_ingest,
     _html_response,
     _json_safe,
+    _ltv_calc_country,
     _ltv_calculator_payload,
+    _ue_by_segment,
     _ue_model_metrics,
     _ue_model_payload,
 )
@@ -80,6 +82,9 @@ def _run_lending_engine(
             # these when the user edits the manual assumptions, mirroring app.py's
             # interactive _render_ue_model_ai_tab.
             "ueModel": _ue_model_payload(c["processed"], ue_data),
+            # The same aggregates per Country x Product (UE > By Country &
+            # Product); empty for a one-country, one-product book.
+            "ueBySegment": _ue_by_segment(c["processed"]),
             # The processed frame, not the raw resolved one - app.py's Summary tab
             # reads the same post-process_data_input columns (Reached T+3?, Term).
             "summaryMetrics": lending_summary_metrics(c["processed"], c["gi"], ue_data, ltv_data),
@@ -201,6 +206,8 @@ def export_lending(body: LendingAnalyseBody) -> Response:
         derived_data=_lending_derived_data(body, c["processed"], c["currencies"]),
         summary_cohorts=c["summary_cohorts"],
         app_layout=True,
+        ue_segments=_ue_by_segment(c["processed"]),
+        ue_segment_inputs=body.ueSegmentInputs.model_dump() if body.ueSegmentInputs else None,
     )
     if body.chatHistory:
         xlsx_bytes = _add_chat_history_sheet(xlsx_bytes, body.chatHistory)
@@ -362,8 +369,9 @@ def export_html_lending(
     result = analyse_lending(body)
     ue, ltv_data = result.get("ue") or {}, result.get("ltv") or {}
     use_all = bool(ltv and ltv.includeUnfinishedLoans)
+    ltv = _ltv_calc_country(ltv or LtvCalcBody(), result.get("ltvByCountry") or [])
     ltv_calc = _ltv_calculator_payload(
-        (ltv or LtvCalcBody()).model_copy(
+        ltv.model_copy(
             update={
                 "averageInterest": result.get("ltvInterest", ue.get("Average Interest %")),
                 "termDays": ltv_data.get("Average Term"),
@@ -371,8 +379,5 @@ def export_html_lending(
             }
         )
     )
-    ltv_calc = (
-        _ltv_calc_blended(ltv or LtvCalcBody(), result.get("ltvByCountry") or [], use_all)
-        or ltv_calc
-    )
+    ltv_calc = _ltv_calc_blended(ltv, result.get("ltvByCountry") or [], use_all) or ltv_calc
     return _html_response("lending", result, body.generalInputs.model_dump(), ltv_calc, pdf, label)

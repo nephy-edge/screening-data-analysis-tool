@@ -15,6 +15,21 @@ Pure computation only - no Streamlit, no formatting. Callers format.
 import pandas as pd
 
 
+def principal_outstanding_by_loan(df: pd.DataFrame) -> pd.Series:
+    """Per-loan principal still owed, for the loans passed in (callers pass
+    the not-yet-matured ones). ASSUMPTION: payments split pro rata between
+    principal and interest/fees, floored at 0; a mapped "Principal
+    Outstanding" column (the lender's own balance) replaces the estimate loan
+    by loan, blanks falling back to it."""
+    # A blank interest/fee counts as 0, so a loan with no fee still counts.
+    owed = df["Principal Value"] + df["Expected Interest"].fillna(0) + df["Expected Fee"].fillna(0)
+    repaid = df["Total Paid"] * df["Principal Value"] / owed
+    per_loan = (df["Principal Value"] - repaid).clip(lower=0)
+    if "Principal Outstanding" in df.columns:
+        per_loan = df["Principal Outstanding"].clip(lower=0).fillna(per_loan)
+    return per_loan
+
+
 def lending_summary_metrics(
     df: pd.DataFrame, gi, ue_data: dict, ltv_data: dict, active_status_values=None
 ) -> dict:
@@ -50,20 +65,7 @@ def lending_summary_metrics(
     if gbv_df.empty:
         principal_outstanding = None
     else:
-        # A blank interest/fee counts as 0 (as in the column sums above), so a
-        # loan with no fee still counts instead of dropping out as NaN.
-        owed = (
-            gbv_df["Principal Value"]
-            + gbv_df["Expected Interest"].fillna(0)
-            + gbv_df["Expected Fee"].fillna(0)
-        )
-        repaid = gbv_df["Total Paid"] * gbv_df["Principal Value"] / owed
-        per_loan = (gbv_df["Principal Value"] - repaid).clip(lower=0)
-        # A mapped "Principal Outstanding" column (the lender's own balance)
-        # replaces the estimate loan by loan; blanks fall back to it.
-        if "Principal Outstanding" in gbv_df.columns:
-            per_loan = gbv_df["Principal Outstanding"].clip(lower=0).fillna(per_loan)
-        principal_outstanding = per_loan.sum()
+        principal_outstanding = principal_outstanding_by_loan(gbv_df).sum()
 
     matured = df[df["Reached T+3?"]]
     matured_paid = matured["Total Paid"].sum()

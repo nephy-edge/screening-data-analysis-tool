@@ -670,6 +670,303 @@ def _write_derived_data_input(dws, derived_data, n_rows):
         letters[name] = get_column_letter(targets[0])
 
 
+_UE_SEG_INPUTS = "UE Inputs by Country"
+_UE_SEG_SUMMARY = "UE by Country-Product"
+# (header, payload key for the large-tape value fallback, number format)
+_UE_SEG_AGG = [
+    ("Loans", "nTotal", "#,##0"),
+    ("Matured loans", "nMatured", "#,##0"),
+    ("Principal", "principal", "#,##0"),
+    ("Expected interest", "revenue", "#,##0"),
+    ("Total due", "totalDue", "#,##0"),
+    ("Total paid", "totalPaid", "#,##0"),
+    ("Matured principal", "maturedPrincipal", "#,##0"),
+    ("Matured interest", "maturedRevenue", "#,##0"),
+    ("Matured fee", "maturedOriginationIncome", "#,##0"),
+    ("Matured paid", "maturedPaid", "#,##0"),
+    ("Principal outstanding", "principalOutstanding", "#,##0"),
+]
+
+
+def _ue_segment_key(s: pd.Series) -> pd.Series:
+    """Country/Product as _ue_by_segment groups them (stripped, blank shown
+    as '(blank)'), so a SUMIFS criterion matches the app's group exactly."""
+    return s.astype("string").str.strip().fillna("(blank)")
+
+
+def _ue_segment_total(segments) -> dict:
+    """Every group added up into one 'Total' row: sums, with the averaged
+    figures re-weighted (term by principal, matured term by matured principal)."""
+
+    def tot(k):
+        return sum(x.get(k) or 0 for x in segments)
+
+    def wavg(k, w):
+        den = tot(w)
+        return sum((x.get(k) or 0) * (x.get(w) or 0) for x in segments) / den if den else None
+
+    return {
+        "country": "Total",
+        "product": "All products",
+        **{k: tot(k) for _, k, _ in _UE_SEG_AGG},
+        "averageExpectedTerm": wavg("averageExpectedTerm", "principal"),
+        "maturedTermM": wavg("maturedTermM", "maturedPrincipal"),
+    }
+
+
+def _write_ue_segment_sheets(wb, segments, seg_inputs, di) -> list[str]:
+    """UE by Country & Product, all formulas: an inputs tab (the only typed
+    values), one 'UE - <country>' tab per country with a row per product
+    (totals by SUMIFS over Data Input, then the UE Model's maths and an IRR()
+    cash-flow block, ported from web_api.core._ue_model_metrics), a one-row
+    'UE - Total' tab for the whole book (costs weighted by matured principal)
+    and a summary tab linking to them, Total last.
+    `di` = Data Input column letters + last row, or None when Data Input was
+    too large to write (totals then go in as values). Returns the sheet names."""
+    seg_inputs = seg_inputs or {}
+    countries = list(dict.fromkeys(s["country"] for s in segments))
+    per = seg_inputs.get("countries") or {}
+    pct = "0.00%"
+
+    # ---- Inputs ----
+    ws_in = wb.create_sheet(_UE_SEG_INPUTS)
+    heads = [
+        "Country",
+        "Upfront variable costs (% of matured GBV)",
+        "Ongoing variable costs (% of matured GBV)",
+        "Financing cost (% p.a.)",
+        "Facility fee (% p.a.)",
+        "Hedge cost (% p.a.)",
+        "Cost of Finance (% p.a.)",
+    ]
+    for j, h in enumerate(heads, 1):
+        ws_in.cell(row=1, column=j, value=h)
+    keys = [
+        "upfrontCostPct",
+        "ongoingCostPct",
+        "financingCostPct",
+        "facilityFeePct",
+        "hedgeCostPct",
+    ]
+    ws_in.cell(row=1, column=8, value="Matured principal (Total weight)")
+    for i, c in enumerate(countries, 2):
+        vals = per.get(c) or {}
+        ws_in.cell(row=i, column=1, value=c)
+        for j, k in enumerate(keys, 2):
+            ws_in.cell(row=i, column=j, value=float(vals.get(k) or 0)).number_format = pct
+        ws_in.cell(row=i, column=7, value=f"=D{i}+E{i}+F{i}").number_format = pct
+        if di:
+            n = di["last"]
+            ws_in.cell(
+                row=i,
+                column=8,
+                value=f"=SUMIFS('Data Input'!${di['principal']}$2:${di['principal']}${n},"
+                f"'Data Input'!${di['country']}$2:${di['country']}${n},A{i},"
+                f"'Data Input'!${di['matured']}$2:${di['matured']}${n},TRUE)",
+            )
+        else:
+            ws_in.cell(
+                row=i,
+                column=8,
+                value=sum(x.get("maturedPrincipal") or 0 for x in segments if x["country"] == c),
+            )
+        ws_in.cell(row=i, column=8).number_format = "#,##0"
+    # The Total row's costs: each country's, weighted by its matured principal
+    # (the base the costs are charged on).
+    tot_in = len(countries) + 2
+    ws_in.cell(row=tot_in, column=1, value="Total")
+    w = f"$H$2:$H${tot_in - 1}"
+    for j in range(2, 7):
+        lt = get_column_letter(j)
+        ws_in.cell(
+            row=tot_in,
+            column=j,
+            value=f"=IFERROR(SUMPRODUCT({lt}2:{lt}{tot_in - 1},{w})/SUM({w}),0)",
+        ).number_format = pct
+    ws_in.cell(row=tot_in, column=7, value=f"=D{tot_in}+E{tot_in}+F{tot_in}").number_format = pct
+    ws_in.cell(row=tot_in, column=8, value=f"=SUM({w})").number_format = "#,##0"
+    last_in = tot_in
+    s = last_in + 2
+    ws_in.cell(row=s, column=1, value="Settings (apply to every group)")
+    ws_in.cell(row=s + 1, column=1, value="Loss rate used (Actual / Proxy / Input)")
+    ws_in.cell(row=s + 1, column=2, value=seg_inputs.get("lossChoice") or "Actual")
+    ws_in.cell(row=s + 2, column=1, value="Loss rate input (used when Input)")
+    ws_in.cell(
+        row=s + 2, column=2, value=float(seg_inputs.get("lossInputPct") or 0) / 100
+    ).number_format = pct
+    ws_in.cell(row=s + 3, column=1, value="Minimum matured loans per group")
+    ws_in.cell(row=s + 3, column=2, value=int(seg_inputs.get("minMatured") or 50))
+    from openpyxl.worksheet.datavalidation import DataValidation
+
+    dv = DataValidation(type="list", formula1='"Actual,Proxy,Input"', allow_blank=False)
+    ws_in.add_data_validation(dv)
+    dv.add(f"B{s + 1}")
+    choice, loss_in, min_m = (f"'{_UE_SEG_INPUTS}'!$B${s + k}" for k in (1, 2, 3))
+    rng = f"'{_UE_SEG_INPUTS}'!$A$2:$A${last_in}"
+
+    def inp(col: str, r: int) -> str:
+        return f"INDEX('{_UE_SEG_INPUTS}'!${col}$2:${col}${last_in},MATCH($A{r},{rng},0))"
+
+    # ---- One tab per country ----
+    max_n = max([round(x["maturedTermM"]) for x in segments if x.get("maturedTermM")] or [0]) + 3
+    n_cf = max(24, max_n + 6)
+    heads = (
+        ["Country", "Product"]
+        + [h for h, _, _ in _UE_SEG_AGG]
+        + [
+            "Matured owed",
+            "Avg term (months)",
+            "Matured term (months)",
+            "Actual loss rate",
+            "Loss rate used",
+            "Loss % (of principal)",
+            "Product interest rate",
+            "Estimated APR",
+            "Income (net losses)",
+            "Variable costs",
+            "Product contribution",
+            "Cost of Finance (% p.a.)",
+            "Cost of Finance (over loan life)",
+            "Periods (months)",
+            "Gross IRR",
+            "Net IRR",
+            "Flag",
+        ]
+        + [f"CF {k}" for k in range(n_cf + 1)]
+    )
+    col = {h: get_column_letter(j) for j, h in enumerate(heads, 1)}
+    names, links = [], []
+    total = _ue_segment_total(segments)
+    groups = [(c, [x for x in segments if x["country"] == c]) for c in countries]
+    for c, rows in [*groups, ("Total", [total])]:
+        name = f"UE - {c}"[:31]
+        for bad in "[]:*?/\\":
+            name = name.replace(bad, "-")
+        names.append(name)
+        ws = wb.create_sheet(name)
+        for j, h in enumerate(heads, 1):
+            ws.cell(row=1, column=j, value=h)
+        for r, x in enumerate(rows, 2):
+            links.append((name, r))
+            ws.cell(row=r, column=1, value=c)
+            ws.cell(row=r, column=2, value=x["product"] or "All products")
+            if di:
+                d, n = "'Data Input'", di["last"]
+
+                def rg(letter):
+                    return f"{d}!${letter}$2:${letter}${n}"
+
+                # The Total row counts every loan (each has a Country value).
+                crit = (
+                    f'{rg(di["country"])},"<>"'
+                    if c == "Total"
+                    else f"{rg(di['country'])},$A{r},{rg(di['product'])},$B{r}"
+                )
+                mat = f",{rg(di['matured'])},TRUE"
+                aggs = [
+                    f"=COUNTIFS({crit})",
+                    f"=COUNTIFS({crit}{mat})",
+                    f"=SUMIFS({rg(di['principal'])},{crit})",
+                    f"=SUMIFS({rg(di['interest'])},{crit})",
+                    f"=SUMIFS({rg(di['due'])},{crit})",
+                    f"=SUMIFS({rg(di['paid'])},{crit})",
+                    f"=SUMIFS({rg(di['principal'])},{crit}{mat})",
+                    f"=SUMIFS({rg(di['interest'])},{crit}{mat})",
+                    f"=SUMIFS({rg(di['fee'])},{crit}{mat})",
+                    f"=SUMIFS({rg(di['paid'])},{crit}{mat})",
+                    f"=SUMIFS({rg(di['po'])},{crit})",
+                ]
+                term_all = (
+                    f'=IFERROR(SUMIFS({rg(di["tp"])},{crit})/{col["Principal"]}{r}/30.4375,"")'
+                )
+                term_mat = f'=IFERROR(SUMIFS({rg(di["tp"])},{crit}{mat})/{col["Matured principal"]}{r}/30.4375,"")'
+            else:
+                aggs = [x.get(k) for _, k, _ in _UE_SEG_AGG]
+                term_all = (
+                    (x.get("averageExpectedTerm") or 0) / 30.4375
+                    if x.get("averageExpectedTerm")
+                    else None
+                )
+                term_mat = x.get("maturedTermM")
+            for (h, _, fmt), v in zip(_UE_SEG_AGG, aggs):
+                ws[f"{col[h]}{r}"] = v
+                ws[f"{col[h]}{r}"].number_format = fmt
+            ref = {h: f"{col[h]}{r}" for h in col}
+            f = {
+                "Matured owed": f"={ref['Matured principal']}+{ref['Matured interest']}+{ref['Matured fee']}",
+                "Avg term (months)": term_all,
+                "Matured term (months)": term_mat,
+                "Actual loss rate": f'=IFERROR(({ref["Matured owed"]}-{ref["Matured paid"]})/{ref["Matured owed"]},"")',
+                "Loss rate used": f'=IF({choice}="Proxy",IFERROR(1-{ref["Total paid"]}/{ref["Total due"]},""),IF({choice}="Input",{loss_in},{ref["Actual loss rate"]}))',
+                "Loss % (of principal)": f'=IFERROR({ref["Loss rate used"]}*{ref["Matured owed"]}/{ref["Principal"]},"")',
+                "Product interest rate": f'=IFERROR({ref["Expected interest"]}/{ref["Principal"]},"")',
+                "Estimated APR": f'=IFERROR({ref["Product interest rate"]}/{ref["Avg term (months)"]}*12*2,"")',
+                "Income (net losses)": f'=IFERROR(({ref["Matured interest"]}+{ref["Matured fee"]}-{ref["Loss rate used"]}*{ref["Matured owed"]})/{ref["Matured principal"]},"")',
+                "Variable costs": f"={inp('B', r)}+{inp('C', r)}",
+                "Product contribution": f'=IFERROR({ref["Income (net losses)"]}-{ref["Variable costs"]},"")',
+                "Cost of Finance (% p.a.)": f"={inp('G', r)}",
+                "Cost of Finance (over loan life)": f'=IFERROR({ref["Cost of Finance (% p.a.)"]}*{ref["Matured term (months)"]}/12,"")',
+                "Periods (months)": f'=IFERROR(ROUND({ref["Matured term (months)"]},0)+3,"")',
+            }
+            cf0, cfl = col["CF 0"], col[f"CF {n_cf}"]
+            f["Gross IRR"] = (
+                f'=IF({ref["Matured loans"]}<{min_m},"—",IFERROR((1+IRR({cf0}{r}:{cfl}{r}))^12-1,"n/a"))'
+            )
+            f["Net IRR"] = (
+                f"=IF(ISNUMBER({ref['Gross IRR']}),{ref['Gross IRR']}-{ref['Cost of Finance (% p.a.)']},{ref['Gross IRR']})"
+            )
+            f["Flag"] = f'=IF({ref["Matured loans"]}<{min_m},"Too few matured loans","")'
+            for h, v in f.items():
+                ws[ref[h]] = v
+                ws[ref[h]].number_format = (
+                    "#,##0" if h == "Matured owed" else ("#,##0.0" if "months" in h else pct)
+                )
+            # Cash flows of one average matured loan, as the UE Model: month 0
+            # = -principal + fee - upfront cost; months 1..N = owed/N x (1 - loss)
+            # - ongoing cost/N; months past N blank so IRR() skips them.
+            p = f"({ref['Matured principal']}/{ref['Matured loans']})"
+            fee = f"({ref['Matured fee']}/{ref['Matured loans']})"
+            gbv = f"({ref['Matured owed']}/{ref['Matured loans']})"
+            per_n = ref["Periods (months)"]
+            ws[f"{cf0}{r}"] = f'=IFERROR(-{p}+{fee}-{inp("B", r)}*{p},"")'
+            for k in range(1, n_cf + 1):
+                ws[f"{col[f'CF {k}']}{r}"] = (
+                    f'=IFERROR(IF({k}<={per_n},{gbv}/{per_n}*(1-{ref["Loss rate used"]})-{inp("C", r)}*{p}/{per_n},""),"")'
+                )
+        if not di:
+            ws.cell(
+                row=len(rows) + 3,
+                column=1,
+                value="Data Input was too large for Excel, so the totals (Loans to Principal outstanding) are values; everything after them is a formula.",
+            )
+
+    # ---- Summary ----
+    ws_s = wb.create_sheet(_UE_SEG_SUMMARY)
+    show = [
+        "Country",
+        "Product",
+        "Loans",
+        "Matured loans",
+        "Loss % (of principal)",
+        "Income (net losses)",
+        "Variable costs",
+        "Principal outstanding",
+        "Cost of Finance (% p.a.)",
+        "Gross IRR",
+        "Net IRR",
+        "Flag",
+    ]
+    for j, h in enumerate(show, 1):
+        ws_s.cell(row=1, column=j, value=h)
+    for i, (name, r) in enumerate(links, 2):
+        for j, h in enumerate(show, 1):
+            cell = ws_s.cell(row=i, column=j, value=f"='{name}'!{col[h]}{r}")
+            cell.number_format = (
+                "#,##0" if h in ("Loans", "Matured loans", "Principal outstanding") else pct
+            )
+    return [_UE_SEG_INPUTS, _UE_SEG_SUMMARY, *names]
+
+
 def _build_lending_export_workbook(
     df,
     cohorts,
@@ -693,6 +990,8 @@ def _build_lending_export_workbook(
     derived_data=None,
     summary_cohorts=None,
     app_layout=False,
+    ue_segments=None,
+    ue_segment_inputs=None,
 ):
     """Cached on its inputs so it's only rebuilt when the analysis or queued
     custom charts actually change, rather than on every Streamlit rerun (e.g.
@@ -710,7 +1009,12 @@ def _build_lending_export_workbook(
     ]
     if term_supplied:
         raw_cols.append("Term (days)")
-    data_frame = pd.DataFrame({col: df.get(col, pd.Series([None] * len(df))) for col in raw_cols})
+    # Positional, not index-aligned: a Country/Product-filtered df keeps gaps in
+    # its index, and aligning it with the [None]*n filler for a missing column
+    # stretched Data Input with a blank row per filtered-out loan.
+    data_frame = pd.DataFrame(
+        {col: df[col].to_numpy() if col in df else [None] * len(df) for col in raw_cols}
+    )
     orig_source = cohorts[["Cohort", "Total Principal"]].dropna()
 
     buf = io.BytesIO()
@@ -751,6 +1055,7 @@ def _build_lending_export_workbook(
 
         written_rows = _write_data_input_sheet(writer, data_frame)
         dws = writer.sheets["Data Input"]
+        seg_di = None  # Data Input columns for the UE by Country & Product SUMIFS
         if written_rows is not None:
             # "Term (days)" is column 9 (real supplied values, already written by
             # to_excel above) when term_supplied, otherwise it's derived here as a
@@ -776,6 +1081,45 @@ def _build_lending_export_workbook(
                     ).value = f'=IF(OR(ISBLANK(B{r}),ISBLANK(C{r})),"",C{r}-B{r})'
             if derived_data:
                 _write_derived_data_input(dws, derived_data, written_rows)
+            if ue_segments:
+                # Country / Product (grouped as the app groups them) and term x
+                # principal, so the UE by Country & Product tabs can SUMIFS.
+                term_col = 9 if term_supplied else 11
+                first = dws.max_column + 1
+                seg_di = {
+                    "last": written_rows + 1,
+                    "principal": "D",
+                    "interest": "E",
+                    "fee": "F",
+                    "due": "G",
+                    "paid": "H",
+                    "matured": get_column_letter(matured_col),
+                    "country": get_column_letter(first),
+                    "product": get_column_letter(first + 1),
+                    "tp": get_column_letter(first + 2),
+                    "po": get_column_letter(first + 3),
+                }
+                for j, (head, s) in enumerate((("Country", "Country"), ("Product", "Product"))):
+                    dws.cell(row=1, column=first + j, value=head)
+                    vals = (
+                        _ue_segment_key(df[s])
+                        if s in df.columns
+                        else pd.Series("All", index=df.index)
+                    ).tolist()
+                    for r, v in enumerate(vals, 2):
+                        dws.cell(row=r, column=first + j, value=v)
+                dws.cell(row=1, column=first + 2, value="Term x Principal")
+                t = get_column_letter(term_col)
+                for r in range(2, written_rows + 2):
+                    dws.cell(row=r, column=first + 2, value=f"=IFERROR({t}{r}*D{r},0)")
+                # Principal outstanding per loan, as the Summary page (values:
+                # the pro-rata estimate or the tape's own balance; 0 once matured).
+                from summary_metrics import principal_outstanding_by_loan
+
+                po = principal_outstanding_by_loan(df).where(~df["Reached T+3?"], 0).fillna(0)
+                dws.cell(row=1, column=first + 3, value="Principal outstanding")
+                for r, v in enumerate(po.tolist(), 2):
+                    dws.cell(row=r, column=first + 3, value=float(v)).number_format = "#,##0"
 
         if summary_metrics:
             sm = summary_metrics
@@ -1208,6 +1552,13 @@ def _build_lending_export_workbook(
                 "UE Model",
             )
 
+        # ---- UE by Country & Product (app's UE sub-tab of the same name) ----
+        seg_sheets = (
+            _write_ue_segment_sheets(writer.book, ue_segments, ue_segment_inputs, seg_di)
+            if ue_segments
+            else []
+        )
+
         # ---- Data Checks (app's Data Checks tab) ----
         _write_checks_sheet(writer, checks)
 
@@ -1359,6 +1710,9 @@ def _build_lending_export_workbook(
         if app_layout:
             _to_app_layout(writer.book, ue_data, lending_chart_data, cohorts)
             order = _APP_ORDER
+        if seg_sheets:
+            at = order.index("UE Model") + 1
+            order = order[:at] + seg_sheets + order[at:]
         _style_workbook(writer.book)
         writer.book._sheets.sort(
             key=lambda ws: order.index(ws.title) if ws.title in order else len(order)
